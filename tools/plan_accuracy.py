@@ -218,7 +218,9 @@ def main():
     if not os.path.exists(os.path.join(coverage_dir, "apps.yaml")):
         print("Run this from the coverage directory of a Predbat checkout")
         return 1
-    files = sorted(glob.glob(os.path.join(args.dumps, "*.yaml")) + glob.glob(os.path.join(args.dumps, "*.yaml.txt")))
+    # Only real dumps, which have a date and time in their name. A replay can leave a predbat_debug_HH_MM_SS.yaml
+    # behind in the folder, which is a copy of the replayed state and must not be counted as another dump
+    files = sorted(path for path in glob.glob(os.path.join(args.dumps, "*.yaml")) + glob.glob(os.path.join(args.dumps, "*.yaml.txt")) if re.search(r"predbat_debug_\d{8}-\d{6}\.yaml", os.path.basename(path)))
     states = []
     for path in files:
         state = read_dump_state(path, args.option)
