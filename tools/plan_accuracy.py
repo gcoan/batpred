@@ -19,6 +19,7 @@ Run it from the coverage directory of a Predbat checkout (the replay needs the t
     cd coverage
     python3 ../tools/plan_accuracy.py /path/to/dumps
     python3 ../tools/plan_accuracy.py /path/to/dumps --option fleet_power_curves_enable --max-horizon 8
+    python3 ../tools/plan_accuracy.py /path/to/dumps --live-only
 
 Replays take around ten seconds each and are cached in plan_accuracy_cache/ next to the dumps, so
 adding new dumps and running again only replays the new ones.
@@ -183,6 +184,7 @@ def main():
     parser.add_argument("dumps", help="Folder of debug dumps (predbat_debug_*.yaml or *.yaml.txt)")
     parser.add_argument("--option", default="fleet_power_curves_enable", help="Boolean setting to compare on and off")
     parser.add_argument("--max-horizon", type=float, default=8.0, help="Longest look-ahead to compare, in hours")
+    parser.add_argument("--live-only", action="store_true", help="Replay each dump only with the setting it was captured under (about half the time, but no on versus off table)")
     args = parser.parse_args()
 
     coverage_dir = os.getcwd()
@@ -211,6 +213,8 @@ def main():
         if not later:
             continue
         for value in (True, False):
+            if args.live_only and state["live"] is not None and value != state["live"]:
+                continue
             rows = replay(path, args.option, value, cache_dir, coverage_dir)
             if rows is None:
                 continue
