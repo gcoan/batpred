@@ -176,6 +176,33 @@ def print_live_view(live_errors, option):
         print("{:>8} {:>8}  {:>4} {:>+8.1f} {:>8.1f} {:>10.1f}".format(day.strftime("%d %b"), "on" if setting else "off", len(errors), sum(errors) / len(errors), sum(abs(x) for x in errors) / len(errors), statistics.median(abs(x) for x in errors)))
 
 
+def print_split_view(split_errors, option):
+    """
+    Print, for the days the option was live and for the days it was not, the error of the plan with it on and with it off.
+
+    If the option really helps, the replay with it on should be the closer one on both kinds of day. Plans that were not
+    run are scored against what the batteries did following the plans that were, so each day is compared with itself.
+    """
+    if not split_errors:
+        return
+    bands = ((0, 2), (2.5, 4), (4.5, 6), (6.5, 8))
+    print("\nSame days, both settings replayed ({} - mean abs / median abs / mean signed, percentage points)".format(option))
+    print("{:>14} {:>8}  {:>5}   {:>26}   {:>26}".format("days it was", "horizon", "n", "replayed on: abs med mean", "replayed off: abs med mean"))
+    for live in (True, False):
+        for low, high in bands:
+            cells = []
+            count = 0
+            for value in (True, False):
+                errors = [err for horizon, err in split_errors.get((live, value), []) if low <= horizon <= high]
+                count = len(errors) if value else count
+                if errors:
+                    cells.append("{:>8.1f} {:>6.1f} {:>+8.1f}".format(sum(abs(x) for x in errors) / len(errors), statistics.median(abs(x) for x in errors), sum(errors) / len(errors)))
+                else:
+                    cells.append("{:>24}".format("-"))
+            if count:
+                print("{:>14} {:>3.1f}-{:<3.1f}h  {:>5}   {}   {}".format("live on" if live else "live off", low, high, count, cells[0], cells[1]))
+
+
 def main():
     """
     Replay the dumps and print the error table.
@@ -208,6 +235,7 @@ def main():
     results = {True: {}, False: {}}
     detail = []
     live_errors = []
+    split_errors = {}
     for index, (start, path, state) in enumerate(states):
         later = [item for item in states[index + 1 :] if item[0] - start <= timedelta(hours=args.max_horizon)]
         if not later:
@@ -226,6 +254,8 @@ def main():
                 horizon = round((end - start).total_seconds() / 3600.0 * 2) / 2.0
                 error = predicted - actual
                 results[value].setdefault(horizon, []).append(error)
+                if state["live"] is not None and end_state["live"] == state["live"]:
+                    split_errors.setdefault((state["live"], value), []).append((horizon, error))
                 detail.append((start, end, value, predicted, actual))
                 # The plan that was really live: the replay with the setting the dump had, scored only where the
                 # setting did not change between the two dumps, so each comparison belongs to one setting
@@ -254,6 +284,7 @@ def main():
             )
         )
     print_live_view(live_errors, args.option)
+    print_split_view(split_errors, args.option)
 
     print("\nEach comparison")
     print("{:>16} {:>16}   {:>9} {:>9} {:>9}".format("plan from", "compared at", "on", "off", "actual"))
