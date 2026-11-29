@@ -121,6 +121,7 @@ collapsable
 colorbar
 colorscale
 compareform
+computus
 configform
 connack
 Consolas
