@@ -22,6 +22,7 @@ from const import KEEP_TARGET_MIN_RATE, PREDICT_STEP, PV_SCENARIO_NOMINAL, PV_SC
 
 from utils import (
     derive_fleet_power_curves,
+    fleet_charge_windows_ahead,
     fleet_limited_rate_curve,
     remove_intersecting_windows,
     rate_curve_function,
@@ -190,7 +191,14 @@ class Prediction(PredictionBatch):
             # Several inverters: what the fleet can deliver at each aggregate SoC from where its inverters are now (#830)
             self.fleet_charge_fractions, self.fleet_discharge_fractions = (None, None)
             if getattr(base, "fleet_power_curves_enable", False):
-                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(getattr(base, "inverters", []), self.soc_kw)
+                inverters = getattr(base, "inverters", [])
+                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(inverters, self.soc_kw)
+                if self.fleet_discharge_fractions is not None:
+                    # Today's imbalance holds until the first charge window long enough to level the fleet; after each window the
+                    # inverters are where all the charge so far leaves them (the most the windows allow, as the curves are made before the plans)
+                    stages = fleet_charge_windows_ahead(getattr(base, "charge_window_best", None), base.minutes_now)
+                    self.fleet_stage_ends = [end for end, _ in stages]
+                    self.fleet_discharge_stages = [derive_fleet_power_curves(inverters, self.soc_kw, charge_minutes=minutes)[1] for _, minutes in stages]
             self.battery_temperature = base.battery_temperature
             self.battery_temperature_prediction = base.battery_temperature_prediction
             self.battery_rate_max_scaling = base.battery_rate_max_scaling
@@ -554,22 +562,32 @@ class Prediction(PredictionBatch):
             self.prediction_cache_export_end[key] = end_socs
         return end_socs
 
-    def rate_curves(self, temperature):
+    def fleet_stage(self, minute):
+        """
+        How many of the fleet's long charge windows have ended by this minute (from now), 0 if none or no fleet curves
+        """
+        return sum(1 for end in getattr(self, "fleet_stage_ends", None) or () if minute >= end)
+
+    def rate_curves(self, temperature, minute=0):
         """
         (charge, discharge) battery ceiling curves for one battery temperature: 101 entries by SoC percent in kW per
         minute, read from the rate grids (rated x grid value). Memoised per temperature, as a forecast holds one value
-        for hours at a time.
+        for hours at a time. A multi-inverter fleet's discharge differs after each sizeable charge window (minute is
+        the minutes from now).
         """
         memo = self.__dict__.setdefault("rate_curve_memo", {})
-        curves = memo.get(temperature)
+        stage = self.fleet_stage(minute)
+        key = (temperature, stage)
+        curves = memo.get(key)
         if curves is None:
             curves = (
                 rate_grid_curve(self.battery_charge_rate_grid, temperature, rated=self.battery_rate_max_charge),
                 rate_grid_curve(self.battery_discharge_rate_grid, temperature, rated=self.battery_rate_max_discharge),
             )
             if getattr(self, "fleet_charge_fractions", None) is not None:
-                curves = (fleet_limited_rate_curve(curves[0], self.fleet_charge_fractions), fleet_limited_rate_curve(curves[1], self.fleet_discharge_fractions))
-            memo[temperature] = curves
+                discharge_fractions = self.fleet_discharge_stages[stage - 1] if stage else self.fleet_discharge_fractions
+                curves = (fleet_limited_rate_curve(curves[0], self.fleet_charge_fractions), fleet_limited_rate_curve(curves[1], discharge_fractions))
+            memo[key] = curves
         return curves
 
     def run_prediction(self, charge_limit, charge_window, export_window, export_limits, pv_scenario, end_record, save=None, step=PREDICT_STEP, cache=False, export_floor=True, series=True):
@@ -795,6 +813,8 @@ class Prediction(PredictionBatch):
         set_discharge_during_charge = self.set_discharge_during_charge
         rate_curves = self.rate_curves
         curve_temperature = None
+        curve_stage = 0
+        fleet_stage = self.fleet_stage
         charge_rate_curve = discharge_rate_curve = charge_rate_lookup = discharge_rate_lookup = None
         calculate_export_on_pv = self.calculate_export_on_pv
 
@@ -865,9 +885,11 @@ class Prediction(PredictionBatch):
 
             # Project battery temperature
             battery_temperature = battery_temperature_prediction.get(minute, self.battery_temperature)
-            if battery_temperature != curve_temperature:
-                # A forecast holds one temperature for hours, so the curves are only looked up when it changes
-                charge_rate_curve, discharge_rate_curve = rate_curves(battery_temperature)
+            stage = fleet_stage(minute)
+            if battery_temperature != curve_temperature or stage != curve_stage:
+                # A forecast holds one temperature for hours, so the curves are only looked up when it changes (or the fleet's discharge does)
+                charge_rate_curve, discharge_rate_curve = rate_curves(battery_temperature, minute)
+                curve_stage = stage
                 charge_rate_lookup = rate_curve_function(charge_rate_curve)
                 discharge_rate_lookup = rate_curve_function(discharge_rate_curve)
                 curve_temperature = battery_temperature

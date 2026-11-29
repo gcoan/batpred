@@ -2975,7 +2975,51 @@ def _share_by_weight(total, room, weights):
     return out
 
 
-def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None):
+def _charge_for_minutes(soc, cap, rate_charge, charge_taper, minutes, percent):
+    """
+    The inverters' SoCs (kWh) after each has charged at its own rate (kW per minute), following its taper, for this many minutes
+    """
+    out = list(soc)
+    for i in range(len(out)):
+        for _ in range(int(minutes)):
+            if out[i] >= cap[i] - 1e-6:
+                break
+            out[i] = min(cap[i], out[i] + rate_charge[i] * charge_taper.get(percent(out[i], cap[i]), 1.0))
+    return out
+
+
+def fleet_charge_windows_ahead(charge_windows, minutes_now, min_length=60):
+    """
+    The charge windows long enough to level a multi-inverter fleet: contiguous windows are merged (a charge period is often
+    held as several half-hour slots) and a window of at least min_length minutes counts.
+
+    Args:
+        charge_windows: list of dictionaries with start and end in minutes (charge_window_best)
+        minutes_now: the current minute, the start of the forecast
+
+    Returns:
+        a list of (minutes from now when the window ends, minutes of charge all the windows so far give from now), one per
+        window, empty if there are none
+    """
+    merged = []
+    for window in charge_windows or []:
+        if window["end"] <= minutes_now:
+            continue
+        if merged and window["start"] <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], window["end"])
+        else:
+            merged.append([window["start"], window["end"]])
+    stages = []
+    total = 0
+    for start, end in merged:
+        length = end - max(start, minutes_now)
+        if length >= min_length:
+            total += length
+            stages.append((end - minutes_now, total))
+    return stages
+
+
+def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, charge_minutes=None):
     """
     Build the aggregate battery power curves of a multi-inverter fleet from what each inverter can deliver at its own SoC (#830)
 
@@ -2984,12 +3028,13 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
     reserve (or filled up) drops out, and the rate the fleet can give falls with it. This works out that fraction at each
     aggregate SoC so the simulator stops promising a rate the inverters cannot deliver.
 
-    A charge follows the executor, which shares a change between the inverters by their rates, up from today's state; below
-    today's SoC it starts from an emptied fleet. A discharge assumes the inverters are level (the same percent full), because
-    a plan usually charges the fleet before it discharges it, which evens the inverters out, so today's imbalance says little
-    about where they will be when the discharge comes. Two things still stop an inverter delivering: its reserve, below which it
-    drops out (an inverter with a higher reserve drops out first), and a discharge rate of zero (held), which strands its energy,
-    as that cannot be delivered however full the fleet is.
+    The path through the inverters' SoCs is that of the executor, which shares a change between the inverters by their rates:
+    a charge goes up from today's state (below today's SoC it starts from an emptied fleet) and a discharge goes down from it,
+    an inverter dropping out at its own reserve (an inverter with a higher reserve drops out first). A held inverter (discharge
+    rate of zero) keeps its energy, as that cannot be delivered however full the fleet is.
+
+    With charge_minutes, the discharge is that of the fleet once it has charged for that long (the length of the charge windows so far),
+    for use after them, when today's imbalance has been partly or wholly charged away.
 
     Args:
         inverters: list of inverters (objects or dictionaries) with soc_kw, soc_max, reserve, battery_rate_max_charge and
@@ -2997,6 +3042,7 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
         soc_total: the aggregate SoC in kWh; the inverters' SoCs are scaled to match if they disagree
         battery_charge_curve: the taper each battery follows when charging (percent: fraction), applied at each inverter's own SoC
         battery_discharge_curve: the same when discharging
+        charge_minutes: if given, the discharge curve is for the fleet after charging for this many minutes from today's state
 
     Returns:
         (charge curve, discharge curve) as dictionaries of percent to fraction, leaving out entries at 1.0 as that is the
@@ -3030,16 +3076,25 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
     def percent(value, size):
         return 0 if size <= 0 else min(max(int(round(100.0 * value / size)), 0), 100)
 
+    start = soc
+    if charge_minutes:
+        start = _charge_for_minutes(soc, cap, rate_charge, charge_taper, charge_minutes, percent)
+    start_total = sum(start)
+
     charge_curve = {}
     discharge_curve = {}
     for pc in range(101):
         target = cap_total * pc / 100.0
 
-        # Discharge: a level fleet, apart from held inverters whose energy stays where it is
-        free = sum(cap[i] for i in members if rate_discharge[i] > 0)
-        stranded = sum(soc[i] for i in members if rate_discharge[i] <= 0)
-        share = min(max(target - stranded, 0.0) / free, 1.0) if free > 0 else 0.0
-        level = [cap[i] * share if rate_discharge[i] > 0 else soc[i] for i in members]
+        # Discharge: down from the starting state (today's, or after a charge), or up from it if the target is above
+        if target <= start_total:
+            room = [max(start[i] - reserve[i], 0.0) for i in members]
+            moved = _share_by_weight(start_total - target, room, rate_discharge)
+            level = [start[i] - moved[i] for i in members]
+        else:
+            room = [max(cap[i] - start[i], 0.0) for i in members]
+            moved = _share_by_weight(target - start_total, room, rate_charge)
+            level = [start[i] + moved[i] for i in members]
         power = sum(rate_discharge[i] * discharge_taper.get(percent(level[i], cap[i]), 1.0) for i in members if rate_discharge[i] > 0 and level[i] > reserve[i] + 1e-6)
         discharge_curve[pc] = power / sum_discharge
 
