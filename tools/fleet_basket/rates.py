@@ -34,5 +34,6 @@ TARIFFS = {
     "cosy_agile": (COSY, AGILE_EXPORT),
     "go_flat": (GO, FLAT_EXPORT),
     "go_agile": (GO, AGILE_EXPORT),
+    "agile_agile": (AGILE_IMPORT, AGILE_EXPORT),
     "flux": (FLUX_IMPORT, FLUX_EXPORT),
 }
