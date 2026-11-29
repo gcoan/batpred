@@ -2748,9 +2748,12 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
     reserve (or filled up) drops out, and the rate the fleet can give falls with it. This works out that fraction at each
     aggregate SoC so the simulator stops promising a rate the inverters cannot deliver.
 
-    The path through the inverters' SoCs is that of the executor, which shares a change between the inverters by their
-    rates: discharging down from today's state and charging up from it. Below today's SoC a charge starts from an emptied
-    fleet and above today's SoC a discharge starts from a level fleet, as that is where those start from in a plan.
+    A charge follows the executor, which shares a change between the inverters by their rates, up from today's state; below
+    today's SoC it starts from an emptied fleet. A discharge assumes the inverters are level (the same percent full), because
+    a plan usually charges the fleet before it discharges it, which evens the inverters out, so today's imbalance says little
+    about where they will be when the discharge comes. Two things still stop an inverter delivering: its reserve, below which it
+    drops out (an inverter with a higher reserve drops out first), and a discharge rate of zero (held), which strands its energy,
+    as that cannot be delivered however full the fleet is.
 
     Args:
         inverters: list of inverters (objects or dictionaries) with soc_kw, soc_max, reserve, battery_rate_max_charge and
@@ -2796,14 +2799,12 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
     for pc in range(101):
         target = cap_total * pc / 100.0
 
-        # Discharge: down from today's state, or from a level fleet above it
-        if target <= soc_total:
-            room = [max(soc[i] - reserve[i], 0.0) for i in members]
-            moved = _share_by_weight(soc_total - target, room, rate_discharge)
-            level = [soc[i] - moved[i] for i in members]
-        else:
-            level = [cap[i] * pc / 100.0 for i in members]
-        power = sum(rate_discharge[i] * discharge_taper.get(percent(level[i], cap[i]), 1.0) for i in members if level[i] > reserve[i] + 1e-6)
+        # Discharge: a level fleet, apart from held inverters whose energy stays where it is
+        free = sum(cap[i] for i in members if rate_discharge[i] > 0)
+        stranded = sum(soc[i] for i in members if rate_discharge[i] <= 0)
+        share = min(max(target - stranded, 0.0) / free, 1.0) if free > 0 else 0.0
+        level = [cap[i] * share if rate_discharge[i] > 0 else soc[i] for i in members]
+        power = sum(rate_discharge[i] * discharge_taper.get(percent(level[i], cap[i]), 1.0) for i in members if rate_discharge[i] > 0 and level[i] > reserve[i] + 1e-6)
         discharge_curve[pc] = power / sum_discharge
 
         # Charge: up from today's state, or from an emptied fleet below it

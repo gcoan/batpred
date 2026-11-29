@@ -45,12 +45,21 @@ def test_fleet_power_curves(my_predbat):
         print("ERROR: Nothing should be delivered at reserve, got {}".format(discharge))
         failed = True
 
-    # Unequal sizes, equal rates: the smaller battery runs out first and the fleet rate halves
-    inverters = [_inverter(10.0, 10.0), _inverter(2.0, 2.0)]
-    charge, discharge = derive_fleet_power_curves(inverters, 12.0)
-    low = discharge.get(10, 1.0)
-    if abs(low - 0.5) > 0.01:
-        print("ERROR: With the small battery near empty only half the fleet rate should remain at 10%, got {}".format(low))
+    # Different reserves: the inverter with the higher reserve drops out first and the fleet rate halves until the other reaches its own
+    inverters = [_inverter(5.0, 10.0, reserve_percent=4), _inverter(5.0, 10.0, reserve_percent=50)]
+    charge, discharge = derive_fleet_power_curves(inverters, 10.0)
+    if abs(discharge.get(30, 1.0) - 0.5) > 0.01 or discharge.get(60, 1.0) != 1.0 or discharge.get(4, 1.0) != 0.0:
+        print("ERROR: The higher reserve should drop out first, got {} at 30, {} at 60 and {} at 4".format(discharge.get(30, 1.0), discharge.get(60, 1.0), discharge.get(4, 1.0)))
+        failed = True
+
+    # Today's imbalance is not carried into a discharge, as a charge usually evens the inverters out first (#830): the same total gives the same discharge curve
+    uneven_today = derive_fleet_power_curves([_inverter(10.0, 10.0), _inverter(2.0, 10.0)], 12.0)
+    level_today = derive_fleet_power_curves([_inverter(6.0, 10.0), _inverter(6.0, 10.0)], 12.0)
+    if uneven_today[1] != level_today[1]:
+        print("ERROR: The discharge curve should not depend on how uneven the inverters are today, got {} against {}".format(uneven_today[1], level_today[1]))
+        failed = True
+    if uneven_today[0] == level_today[0]:
+        print("ERROR: The charge curve should still follow today's state")
         failed = True
 
     # A full inverter stops charging: charge curve halves near the top for a pair where one is already full
@@ -111,18 +120,18 @@ def test_fleet_power_curves_prediction(my_predbat):
     load_step = {minute: 0.1 for minute in range(0, my_predbat.forecast_minutes, step)}
     rate = 2.6 / 60.0
 
-    def fleet(socs):
-        """Two inverters of 10 kWh at the given SoCs"""
-        return [SimpleNamespace(soc_kw=soc, soc_max=10.0, reserve=0.4, battery_rate_max_charge=rate, battery_rate_max_discharge=rate) for soc in socs]
+    def fleet(socs, reserves=(0.4, 0.4)):
+        """Two inverters of 10 kWh at the given SoCs and reserves"""
+        return [SimpleNamespace(soc_kw=soc, soc_max=10.0, reserve=reserve, battery_rate_max_charge=rate, battery_rate_max_discharge=rate) for soc, reserve in zip(socs, reserves)]
 
     saved = (my_predbat.inverters, my_predbat.soc_kw, my_predbat.soc_max, my_predbat.battery_rate_max_charge, my_predbat.battery_rate_max_discharge, getattr(my_predbat, "fleet_power_curves_enable", False))
     my_predbat.soc_max = 20.0
     my_predbat.battery_rate_max_charge = 2 * rate
     my_predbat.battery_rate_max_discharge = 2 * rate
 
-    def curves(enable, socs):
+    def curves(enable, socs, reserves=(0.4, 0.4)):
         """The Prediction's (charge, discharge) rate curves for 10 degrees"""
-        my_predbat.inverters = fleet(socs)
+        my_predbat.inverters = fleet(socs, reserves)
         my_predbat.soc_kw = sum(socs)
         my_predbat.fleet_power_curves_enable = enable
         return Prediction(my_predbat, pv_step, pv_step, load_step, load_step).rate_curves(10)
@@ -135,8 +144,12 @@ def test_fleet_power_curves_prediction(my_predbat):
         print("ERROR: Balanced inverters should leave the rate curves unchanged between reserve and full")
         failed = True
     uneven_charge, uneven_discharge = curves(True, [10.0, 0.4])
-    if uneven_discharge[10] > rate * 1.01 or uneven_discharge[10] <= 0:
-        print("ERROR: With one inverter run down only one inverter's discharge rate should remain at 10%, got {} against {}".format(uneven_discharge[10], rate))
+    reserve_charge, reserve_discharge = curves(True, [5.0, 5.0], reserves=(0.4, 5.0))
+    if reserve_discharge[10] > rate * 1.01 or reserve_discharge[10] <= 0:
+        print("ERROR: With one inverter at its reserve only one inverter's discharge rate should remain at 10%, got {} against {}".format(reserve_discharge[10], rate))
+        failed = True
+    if uneven_discharge[10] != plain_discharge[10]:
+        print("ERROR: An inverter that is run down today should not limit a discharge, got {} against {}".format(uneven_discharge[10], plain_discharge[10]))
         failed = True
     if uneven_charge[75] > rate * 1.01:
         print("ERROR: With one inverter full only one inverter's charge rate should remain at 75%, got {} against {}".format(uneven_charge[75], rate))
