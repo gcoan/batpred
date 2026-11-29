@@ -192,7 +192,7 @@ class Prediction(PredictionBatch):
             self.fleet_charge_fractions, self.fleet_discharge_fractions = (None, None)
             if getattr(base, "fleet_power_curves_enable", False):
                 mode = os.environ.get("FLEET_DISCHARGE", "state")
-                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(getattr(base, "inverters", []), self.soc_kw, discharge_from_state=(mode == "state" or mode == "window"))
+                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(getattr(base, "inverters", []), self.soc_kw, discharge_from_state=(mode == "state" or mode == "window"), discharge_from_full=(mode == "full"))
                 self.fleet_boundary = None
                 if mode == "window" and self.fleet_discharge_fractions is not None:
                     # Today's imbalance holds only until the next sizeable charge window has levelled the inverters

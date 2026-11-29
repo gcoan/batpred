@@ -2739,7 +2739,7 @@ def _share_by_weight(total, room, weights):
     return out
 
 
-def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, discharge_from_state=True):
+def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, discharge_from_state=True, discharge_from_full=False):
     """
     Build the aggregate battery power curves of a multi-inverter fleet from what each inverter can deliver at its own SoC (#830)
 
@@ -2797,7 +2797,11 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
         target = cap_total * pc / 100.0
 
         # Discharge: down from today's state, or from a level fleet above it
-        if target <= soc_total and discharge_from_state:
+        if discharge_from_full:
+            room = [max(cap[i] - reserve[i], 0.0) for i in members]
+            moved = _share_by_weight(cap_total - target, room, rate_discharge)
+            level = [cap[i] - moved[i] for i in members]
+        elif target <= soc_total and discharge_from_state:
             room = [max(soc[i] - reserve[i], 0.0) for i in members]
             moved = _share_by_weight(soc_total - target, room, rate_discharge)
             level = [soc[i] - moved[i] for i in members]
