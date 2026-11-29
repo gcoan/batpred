@@ -17,6 +17,7 @@ of the forecast period. Used by the optimiser to evaluate different charge/disch
 plans and select the one with the lowest cost metric.
 """
 
+import os
 from datetime import timedelta
 from const import KEEP_TARGET_MIN_RATE, PREDICT_STEP, PV_SCENARIO_NOMINAL, PV_SCENARIO_PV10, PV_SCENARIO_PV90, RUN_EVERY, TIME_FORMAT, EXPORT_LIMIT_FREEZE, EXPORT_LIMIT_IDLE, EXPORT_MODE_TARGET, EXPORT_MODE_FREEZE, EXPORT_MODE_IDLE
 
@@ -190,7 +191,26 @@ class Prediction(PredictionBatch):
             # Several inverters: what the fleet can deliver at each aggregate SoC from where its inverters are now (#830)
             self.fleet_charge_fractions, self.fleet_discharge_fractions = (None, None)
             if getattr(base, "fleet_power_curves_enable", False):
-                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(getattr(base, "inverters", []), self.soc_kw)
+                mode = os.environ.get("FLEET_DISCHARGE", "state")
+                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(getattr(base, "inverters", []), self.soc_kw, discharge_from_state=(mode == "state" or mode == "window"))
+                self.fleet_boundary = None
+                if mode == "window" and self.fleet_discharge_fractions is not None:
+                    # Today's imbalance holds only until the next sizeable charge window has levelled the inverters
+                    _, self.fleet_discharge_fractions_late = derive_fleet_power_curves(getattr(base, "inverters", []), self.soc_kw, discharge_from_state=False)
+                    merged = []
+                    for window in getattr(base, "charge_window_best", None) or []:
+                        if window["end"] <= base.minutes_now:
+                            continue
+                        if merged and window["start"] <= merged[-1][1]:
+                            merged[-1][1] = max(merged[-1][1], window["end"])
+                        else:
+                            merged.append([window["start"], window["end"]])
+                    for start, end in merged:
+                        if end - start >= 60:
+                            self.fleet_boundary = end - base.minutes_now
+                            break
+                    if os.environ.get("FLEET_DEBUG"):
+                        print("FLEETDBG boundary", self.fleet_boundary, "now", base.minutes_now, "windows", [(w["start"], w["end"]) for w in (getattr(base, "charge_window_best", None) or [])][:6])
             self.battery_temperature = base.battery_temperature
             self.battery_temperature_prediction = base.battery_temperature_prediction
             self.battery_rate_max_scaling = base.battery_rate_max_scaling
@@ -536,22 +556,25 @@ class Prediction(PredictionBatch):
             self.prediction_cache_export_end[key] = end_socs
         return end_socs
 
-    def rate_curves(self, temperature):
+    def rate_curves(self, temperature, minute=0):
         """
         (charge, discharge) battery ceiling curves for one battery temperature: 101 entries by SoC percent in kW per
         minute, read from the rate grids (rated x grid value). Memoised per temperature, as a forecast holds one value
         for hours at a time.
         """
         memo = self.__dict__.setdefault("rate_curve_memo", {})
-        curves = memo.get(temperature)
+        late = getattr(self, "fleet_boundary", None) is not None and minute >= self.fleet_boundary
+        key = (temperature, late)
+        curves = memo.get(key)
         if curves is None:
             curves = (
                 rate_grid_curve(self.battery_charge_rate_grid, temperature, rated=self.battery_rate_max_charge),
                 rate_grid_curve(self.battery_discharge_rate_grid, temperature, rated=self.battery_rate_max_discharge),
             )
             if getattr(self, "fleet_charge_fractions", None) is not None:
-                curves = (fleet_limited_rate_curve(curves[0], self.fleet_charge_fractions), fleet_limited_rate_curve(curves[1], self.fleet_discharge_fractions))
-            memo[temperature] = curves
+                discharge_fractions = self.fleet_discharge_fractions_late if late else self.fleet_discharge_fractions
+                curves = (fleet_limited_rate_curve(curves[0], self.fleet_charge_fractions), fleet_limited_rate_curve(curves[1], discharge_fractions))
+            memo[key] = curves
         return curves
 
     def run_prediction(self, charge_limit, charge_window, export_window, export_limits, pv_scenario, end_record, save=None, step=PREDICT_STEP, cache=False, export_floor=True, series=True):
@@ -777,6 +800,8 @@ class Prediction(PredictionBatch):
         set_discharge_during_charge = self.set_discharge_during_charge
         rate_curves = self.rate_curves
         curve_temperature = None
+        curve_late = False
+        fleet_boundary = getattr(self, "fleet_boundary", None)
         charge_rate_curve = discharge_rate_curve = charge_rate_lookup = discharge_rate_lookup = None
         calculate_export_on_pv = self.calculate_export_on_pv
 
@@ -847,9 +872,11 @@ class Prediction(PredictionBatch):
 
             # Project battery temperature
             battery_temperature = battery_temperature_prediction.get(minute, self.battery_temperature)
-            if battery_temperature != curve_temperature:
+            fleet_late = fleet_boundary is not None and minute >= fleet_boundary
+            if battery_temperature != curve_temperature or fleet_late != curve_late:
                 # A forecast holds one temperature for hours, so the curves are only looked up when it changes
-                charge_rate_curve, discharge_rate_curve = rate_curves(battery_temperature)
+                charge_rate_curve, discharge_rate_curve = rate_curves(battery_temperature, minute)
+                curve_late = fleet_late
                 charge_rate_lookup = rate_curve_function(charge_rate_curve)
                 discharge_rate_lookup = rate_curve_function(discharge_rate_curve)
                 curve_temperature = battery_temperature
