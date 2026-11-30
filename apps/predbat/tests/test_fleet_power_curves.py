@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from const import PREDICT_STEP
 from prediction import Prediction
-from utils import derive_fleet_power_curves, describe_fleet_fractions
+from utils import derive_fleet_power_curves, describe_fleet_fractions, fleet_charge_windows_ahead
 
 
 def _inverter(soc, cap, reserve_percent=4, rate_kw=2.6):
@@ -52,14 +52,40 @@ def test_fleet_power_curves(my_predbat):
         print("ERROR: The higher reserve should drop out first, got {} at 30, {} at 60 and {} at 4".format(discharge.get(30, 1.0), discharge.get(60, 1.0), discharge.get(4, 1.0)))
         failed = True
 
-    # Today's imbalance is not carried into a discharge, as a charge usually evens the inverters out first (#830): the same total gives the same discharge curve
+    # A discharge goes down from today's state: with one inverter run down, only the other can deliver, where a level fleet at the same total delivers from both
     uneven_today = derive_fleet_power_curves([_inverter(10.0, 10.0), _inverter(2.0, 10.0)], 12.0)
     level_today = derive_fleet_power_curves([_inverter(6.0, 10.0), _inverter(6.0, 10.0)], 12.0)
-    if uneven_today[1] != level_today[1]:
-        print("ERROR: The discharge curve should not depend on how uneven the inverters are today, got {} against {}".format(uneven_today[1], level_today[1]))
+    if abs(uneven_today[1].get(30, 1.0) - 0.5) > 0.01 or level_today[1].get(30, 1.0) != 1.0:
+        print("ERROR: An inverter run down today should limit a discharge to the other's rate, got {} against {} for a level fleet".format(uneven_today[1].get(30, 1.0), level_today[1].get(30, 1.0)))
         failed = True
     if uneven_today[0] == level_today[0]:
-        print("ERROR: The charge curve should still follow today's state")
+        print("ERROR: The charge curve should follow today's state")
+        failed = True
+
+    # After a charge the inverters are where it leaves them (#830): an hour gives the run-down inverter 2.6 kWh, still short of the other, and 200 minutes fill both
+    uneven = [_inverter(10.0, 10.0), _inverter(2.0, 10.0)]
+    hour = derive_fleet_power_curves(uneven, 12.0, charge_minutes=60)[1]
+    long = derive_fleet_power_curves(uneven, 12.0, charge_minutes=200)[1]
+    if abs(hour.get(30, 1.0) - 0.5) > 0.01 or long.get(30, 1.0) != 1.0:
+        print("ERROR: A short charge should leave the imbalance and a long one level the fleet, got {} after an hour and {} after 200 minutes".format(hour.get(30, 1.0), long.get(30, 1.0)))
+        failed = True
+    # The charge follows the taper: at 25% of the rate the run-down inverter gains a quarter as much and is still short after 200 minutes
+    slow = derive_fleet_power_curves(uneven, 12.0, battery_charge_curve={pc: 0.25 for pc in range(101)}, charge_minutes=200)[1]
+    if abs(slow.get(30, 1.0) - 0.5) > 0.01:
+        print("ERROR: A tapered charge should leave the run-down inverter short, got {}".format(slow.get(30, 1.0)))
+        failed = True
+
+    # The charge windows long enough to level the fleet: contiguous slots merge, short and past ones do not count, and the charge adds up
+    slots = [{"start": 780 + 30 * n, "end": 810 + 30 * n} for n in range(6)]
+    if fleet_charge_windows_ahead(slots, 700) != [(260, 180)] or fleet_charge_windows_ahead(slots, 800) != [(160, 160)]:
+        print("ERROR: Contiguous charge slots should merge into one window, got {} and {}".format(fleet_charge_windows_ahead(slots, 700), fleet_charge_windows_ahead(slots, 800)))
+        failed = True
+    if fleet_charge_windows_ahead(slots, 950) != [] or fleet_charge_windows_ahead([{"start": 780, "end": 810}, {"start": 900, "end": 930}], 700) != [] or fleet_charge_windows_ahead(None, 700) != []:
+        print("ERROR: A passed or short window should not count")
+        failed = True
+    two = [{"start": 240, "end": 420}, {"start": 780, "end": 810}, {"start": 900, "end": 990}]
+    if fleet_charge_windows_ahead(two, 200) != [(220, 180), (790, 270)]:
+        print("ERROR: Each long window should add its charge to the earlier ones, got {}".format(fleet_charge_windows_ahead(two, 200)))
         failed = True
 
     # A full inverter stops charging: charge curve halves near the top for a pair where one is already full
@@ -145,12 +171,26 @@ def test_fleet_power_curves_prediction(my_predbat):
         failed = True
     uneven_charge, uneven_discharge = curves(True, [10.0, 0.4])
     reserve_charge, reserve_discharge = curves(True, [5.0, 5.0], reserves=(0.4, 5.0))
-    if reserve_discharge[10] > rate * 1.01 or reserve_discharge[10] <= 0:
-        print("ERROR: With one inverter at its reserve only one inverter's discharge rate should remain at 10%, got {} against {}".format(reserve_discharge[10], rate))
+    if reserve_discharge[30] > rate * 1.01 or reserve_discharge[30] <= 0:
+        print("ERROR: With one inverter at its reserve only one inverter's discharge rate should remain at 30%, got {} against {}".format(reserve_discharge[30], rate))
         failed = True
-    if uneven_discharge[10] != plain_discharge[10]:
-        print("ERROR: An inverter that is run down today should not limit a discharge, got {} against {}".format(uneven_discharge[10], plain_discharge[10]))
+    if uneven_discharge[10] > rate * 1.01:
+        print("ERROR: An inverter that is run down today should limit a discharge to the other's rate, got {} against {}".format(uneven_discharge[10], rate))
         failed = True
+    # With four hours of charge ahead the fleet is level by the end of it, so the discharge after it is not limited
+    saved_windows = (getattr(my_predbat, "charge_window_best", None), my_predbat.minutes_now)
+    my_predbat.charge_window_best = [{"start": my_predbat.minutes_now + 60 + 30 * n, "end": my_predbat.minutes_now + 90 + 30 * n} for n in range(8)]
+    my_predbat.inverters = fleet([10.0, 0.4])
+    my_predbat.soc_kw = 10.4
+    my_predbat.fleet_power_curves_enable = True
+    window_prediction = Prediction(my_predbat, pv_step, pv_step, load_step, load_step)
+    if window_prediction.fleet_stage_ends != [300] or window_prediction.fleet_stage(299) != 0 or window_prediction.fleet_stage(300) != 1:
+        print("ERROR: The charge window should end 300 minutes ahead, got {}".format(window_prediction.fleet_stage_ends))
+        failed = True
+    if window_prediction.rate_curves(10, 0)[1][10] > rate * 1.01 or abs(window_prediction.rate_curves(10, 300)[1][10] - plain_discharge[10]) > 1e-9:
+        print("ERROR: The discharge should be limited before the charge window and not after it, got {} and {} against {}".format(window_prediction.rate_curves(10, 0)[1][10], window_prediction.rate_curves(10, 300)[1][10], plain_discharge[10]))
+        failed = True
+    my_predbat.charge_window_best, my_predbat.minutes_now = saved_windows
     if uneven_charge[75] > rate * 1.01:
         print("ERROR: With one inverter full only one inverter's charge rate should remain at 75%, got {} against {}".format(uneven_charge[75], rate))
         failed = True
