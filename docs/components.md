@@ -538,7 +538,7 @@ Connects directly to the GivEnergy Cloud to control your GivEnergy inverter and 
 
 #### Important notes (gecloud)
 
-- Requires a GivEnergy Cloud account and API key
+- Requires a GivEnergy Cloud account and API key, or a GivEnergy partner connection set up by Predbat.com
 - Can also control GivEnergy EV chargers and smart devices
 
 #### Configuration Options (gecloud)
@@ -547,9 +547,12 @@ Connects directly to the GivEnergy Cloud to control your GivEnergy inverter and 
 | ------ | ---- | -------- | ------- | ---------- | ----------- |
 | `ge_cloud_direct` | Boolean | One of | false | `ge_cloud_direct` | Set to `true` to enable GivEnergy Cloud for your inverter and EV charger — see [Monitoring and control](#monitoring-and-control-gecloud) |
 | `evc_direct` | Boolean | One of | false | `ge_cloud_evc_direct` | Set to `true`, without `ge_cloud_direct`, to use GivEnergy Cloud for your EV charger only — the inverters are not read or written |
-| `api_key` | String | Yes | - | `ge_cloud_key` | Your GivEnergy Cloud API key |
+| `api_key` | String | Credentials | - | `ge_cloud_key` | Your GivEnergy Cloud API key. In OAuth mode (`ge_cloud_auth_method: oauth`) it instead holds the partner access token supplied by Predbat.com, and may be left out when `ge_cloud_token_hash` is set. Sensitive: keep it in `secrets.yaml` |
+| `auth_method` | String | No | `api_key` | `ge_cloud_auth_method` | `oauth` for a GivEnergy partner connection supplied by Predbat.com; unset uses the personal API key in `ge_cloud_key` |
+| `token_expires_at` | String | No | - | `ge_cloud_token_expires_at` | Partner access token expiry, supplied by Predbat.com |
+| `token_hash` | String | Credentials | - | `ge_cloud_token_hash` | Partner token version supplied by Predbat.com for coordinating refreshes. Used in `oauth` mode. Treat it as sensitive |
 | `automatic` | Boolean | No | false | `ge_cloud_automatic` | Set to `true` to automatically configured Predbat to use GivEnergy Cloud direct (no additional apps.yaml changes required) |
-| `automatic_evc` | Boolean | No | false | `ge_cloud_automatic_evc` | Set to `true` to wire your GivEnergy EV chargers into `car_charging_energy`, `car_charging_planned`, `car_charging_plugged` and `num_cars` — see [EV chargers](#ev-chargers-gecloud). Separate from `ge_cloud_automatic` because it registers a car |
+| `automatic_evc` | Boolean | No | false | `ge_cloud_automatic_evc` | Set to `true` to wire your GivEnergy EV chargers into `car_charging_energy`, `car_charging_planned`, `car_charging_plugged`, `car_charging_now` and `num_cars` — see [EV chargers](#ev-chargers-gecloud). Separate from `ge_cloud_automatic` because it registers a car |
 | `evc_control` | Boolean | No | false | `ge_cloud_evc_control` | Set to `true` to let Predbat start and stop your EV charger from its car charging plan — see [Charger control](#charger-control-gecloud). Needs `ge_cloud_automatic_evc` |
 | `inverter_control` | Boolean | No | true | `ge_cloud_inverter_control` | Set to `false` to monitor the inverter without Predbat controlling it — see [Monitoring and control](#monitoring-and-control-gecloud). Predbat writes no default settings and `ge_cloud_automatic` is ignored; changes you make to the `_gecloud_` entities are still sent |
 | `poll_settings` | Boolean | No | false | `ge_cloud_poll_settings` | Set to `true` to read every inverter register every 10 minutes. Off, the registers Predbat controls are read at startup and every 12 hours (and again on leaving read only mode, or after a control failure at most every 4 hours and once more 30 minutes later if a slot is still failing), and the rest only when there is no stored copy from the last 7 days — see [Register reads](#register-reads-gecloud) |
@@ -557,6 +560,12 @@ Connects directly to the GivEnergy Cloud to control your GivEnergy inverter and 
 | `automatic_shared_ct` | Boolean | No | false | `ge_cloud_automatic_shared_ct` | Set to `true` to force shared CT clamp mode — only the first inverter's grid and load readings are used, preventing double-counting on multi-inverter systems with a single shared CT |
 | `automatic_split_ct` | Boolean | No | false | `ge_cloud_automatic_split_ct` | Set to `true` to force split CT clamp mode — each inverter's readings are summed independently. Takes priority over `ge_cloud_automatic_shared_ct` if both are set |
 | `automatic_split_pv` | Boolean | No | false | `ge_cloud_automatic_split_pv` | Set to `true` to also include standalone PV-only inverters' solar readings in `pv_today`/`pv_power`, in addition to battery inverters |
+
+"One of" needs `ge_cloud_direct` or `ge_cloud_evc_direct` set. "Credentials" needs either `ge_cloud_key`, or `ge_cloud_auth_method: oauth`
+with `ge_cloud_token_hash` - a Predbat.com partner connection can request an access token without a saved one. Both are
+needed: credentials without either switch, or a switch without credentials, leave the component off. If GivEnergy refuses a
+partner connection, the Predbat status asks you to reconnect GivEnergy in Predbat.com instead of checking an API key - see
+[GivEnergy partner connection](apps-yaml.md#givenergy-partner-connection-predbatcom).
 
 #### EMS house load (gecloud)
 
@@ -672,6 +681,12 @@ car planning, in serial order so charger N is car N:
   [manual car SoC](car-charging.md#predbat-led-charging) when the car is unplugged, and lets
   Predbat track the SoC of a car with no **car_charging_soc**. A charger going offline is no
   reading rather than an unplug, so it does not reset the car
+- **car_charging_now** — each charger's `_evc_power_active_import`, so a car counts as
+  charging while its charger draws power. Predbat uses it to hold the house battery while the
+  car charges (with **switch.predbat_car_charging_from_battery** off, the default), whether or
+  not the charge is in a Predbat plan. A charger whose last data point is more than 20 minutes old
+  (offline, say) publishes its import power as `unknown` at the next 5 minute poll, so its last
+  reading does not keep the battery held. If you have set `car_charging_now` yourself in `apps.yaml`, Predbat keeps yours
 - **num_cars** — raised to the number of chargers if it is currently lower, never reduced,
   since another component may have registered cars of its own
 
@@ -780,9 +795,16 @@ Downloads historical energy data from GivEnergy Cloud including consumption, gen
 | Option | Type | Required | Default | Config Key | Description |
 | ------ | ---- | -------- | ------- | ---------- | ----------- |
 | `ge_cloud_data` | Boolean | Yes | - | `ge_cloud_data` | Set to `true` to enable historical data download |
-| `ge_cloud_key` | String | Yes | - | `ge_cloud_key` | Your GivEnergy Cloud API key (same as Cloud Direct) |
+| `ge_cloud_key` | String | Credentials | - | `ge_cloud_key` | Your GivEnergy Cloud API key (same as Cloud Direct). In OAuth mode (`ge_cloud_auth_method: oauth`) it instead holds the partner access token supplied by Predbat.com, and may be left out when `ge_cloud_token_hash` is set. Sensitive: keep it in `secrets.yaml` |
 | `ge_cloud_serial` | String | No | Auto-detected | `ge_cloud_serial` | Your inverter serial number (usually auto-detected) |
+| `auth_method` | String | No | `api_key` | `ge_cloud_auth_method` | `oauth` for a GivEnergy partner connection supplied by Predbat.com (same as Cloud Direct) |
+| `token_expires_at` | String | No | - | `ge_cloud_token_expires_at` | Partner access token expiry, supplied by Predbat.com |
+| `token_hash` | String | Credentials | - | `ge_cloud_token_hash` | Partner token version supplied by Predbat.com for coordinating refreshes. Used in `oauth` mode. Treat it as sensitive |
 | `days_previous` | List | No | [7] | `days_previous` | List of days to download data for, e.g., `[7]` for last week |
+
+"Credentials" needs either `ge_cloud_key`, or `ge_cloud_auth_method: oauth` with `ge_cloud_token_hash`, as well as `ge_cloud_data: true`.
+If a partner connection cannot be authorised, the history download is abandoned without replacing the last good history,
+the component is reported unhealthy, and the status asks you to reconnect GivEnergy in Predbat.com.
 
 ---
 
@@ -1075,7 +1097,7 @@ Predbat supports both of myenergi's APIs:
     - `car_charging_energy` — every Zappi's session energy, so charging is subtracted from your house load rather than being learnt as base load. Ensure `switch.predbat_car_charging_hold` is on (it is by default) for that subtraction to take effect
     - `car_charging_planned` — every Zappi's plug status sensor, one entry per car, so Predbat knows when the car is plugged in and due to charge. The regex the `apps.yaml` templates ship for this key matches the third-party `ha-myenergi` integration's entity names, not the ones Predbat publishes, so without this Predbat would fall back to the `car_charging_threshold` heuristic
     - `car_charging_plugged` — every Zappi's `_plugged` binary sensor, one entry per car. It resets the [manual car SoC](car-charging.md#predbat-led-charging) when the car is unplugged, and lets Predbat track the SoC of a car with no `car_charging_soc`. It reads `unavailable` rather than `off` when the plug state is not known or is a fault, so a dropout does not reset the car
-    - `car_charging_now` — every Zappi's power sensor, one entry per car, so a car counts as charging (or boosting) while its Zappi draws 200W or more. Predbat uses it to hold the house battery while the car charges and to check that Octopus Intelligent dispatches are really charging the car. If you have set `car_charging_now` yourself in `apps.yaml`, Predbat keeps yours
+    - `car_charging_now` — every Zappi's power sensor, one entry per car, so a car counts as charging (or boosting) while its Zappi draws 500W or more. Predbat uses it to hold the house battery while the car charges and to check that Octopus Intelligent dispatches are really charging the car. If you have set `car_charging_now` yourself in `apps.yaml`, Predbat keeps yours
     - `iboost_energy_today` — the first Eddi's session energy (first by serial number). This feeds the iboost model, and it is also subtracted from your historical house load whenever `switch.predbat_iboost_energy_subtract` is on (the default), which happens whether or not iboost itself is enabled
 - If you have an Eddi but charge your car with a different make of charger, set `myenergi_automatic_zappi` to `false`. It gates only the Zappi half, so `iboost_energy_today` is still wired from your Eddi while your Zappi contributes no car inputs and does not compete with the charger you actually use. The mirror case — a Zappi owner whose hot water diversion is handled elsewhere — is `myenergi_automatic_eddi: false`, which wires the Zappis but not `iboost_energy_today`. Turning `myenergi_automatic` off instead drops both halves
 - Only Zappis that are online get a car. A Zappi that has died or been removed but is still listed on your myenergi account is left out, with a `Zappi ... is offline` warning in the log, so it cannot take car 0 from the Zappi you actually use. On the hub serial and API key connection, a Zappi counts as offline when it reports no plug state. On the OAuth connection, myenergi's own online flag decides
