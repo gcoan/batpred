@@ -233,6 +233,37 @@ The baseline of each upcoming session is published in **predbat.saving_session_b
 you normally export at that time), and the `sessions` attribute lists every upcoming joined or available session with its per-half-hour baseline. A session shows no baseline
 until there is enough history (about a week of weekdays, or four weekends); on a new install Predbat starts from whatever import/export history Home Assistant already holds.
 
+The baseline is built from your own import and export sensors (as configured for Predbat), not Octopus's meter readings, so it is only as accurate as those sensors.
+
+Once a plan has been made, each session in `sessions` also shows how the plan would do against its baseline: the plan's net import per half hour
+(`predicted_net`), whether each half hour beats the baseline (`beats_baseline`), the `expected_reward_pence` and `expected_octopoints`, what Predbat's plan
+currently credits the session with (`plan_assumed_pence`: the session rate on every kWh exported, with no baseline) and the difference (`correction_pence`).
+`next_expected_reward_pence` is the expected reward for the next joined session. Octopus only pays for the energy beyond the baseline in each half hour, so
+the expected reward is usually well below what the plan assumes. Sessions from the Octopus Energy integration, which only lists Power Down sessions there, show `event_type` as `TURN_DOWN`.
+
+These figures do not change the plan unless you turn on **switch.predbat_octopus_saving_session_baseline** (default Off). With it On, whenever every joined session
+in the plan has a baseline, Predbat also makes the plan without those sessions priced into the rates, and costs both plans with the reward Octopus would really pay
+on their predicted net import. Pricing a session in credits every kWh the plan cuts, even those above the baseline that earn nothing, so the plan made without it can
+be cheaper - for example when the baseline is a large export that the battery can't beat. Predbat uses whichever plan is cheaper from its next cycle on:
+
+- A switch between the two needs to save at least **input_number.predbat_metric_min_improvement_plan** (default 2p), the same margin any new plan must beat the old one by, so the plan doesn't flip back and forth.
+- The second plan is made at most every 30 minutes, or when the joined sessions change, so the extra planning time is small.
+- If any joined session in the plan has no baseline yet, the plan prices the sessions in as usual.
+- `plan_with_session` on **predbat.saving_session_baseline** shows which plan is in use, and `plan_comparison` shows the last comparison: the true cost and expected
+  reward of each plan, in pence, and when it was made.
+
+With the switch On, Predbat handles a saving session in two stages:
+
+1. **Joining.** With **switch.predbat_octopus_saving_auto_join** On, Predbat joins a session if its headline rate is at least `octopus_saving_session_min_octopoints_per_kwh`,
+   exactly as without this switch. Saving sessions are usually announced on the day, often early afternoon for a late-afternoon session, before Predbat
+   can know much about how the session will go, and Octopus doesn't penalise you for missing the baseline. So joining generally costs nothing.
+2. **Planning.** Once a session is joined and has a baseline, Predbat decides every 30 minutes, using its latest load and solar forecasts, whether
+   chasing the session is worth changing the plan for, as above.
+
+So a session can be joined and then planned without it priced in, typically when the baseline is a large export that the battery can't beat. That is
+expected: Predbat has judged that changing the plan won't earn more than it costs. Normal running can still beat the baseline in some half hours, so the
+session may still earn a little. `plan_comparison` on **predbat.saving_session_baseline** shows the expected reward of each plan.
+
 Note that Predbat's operational mode **select.predbat_mode** must be set to either 'Control charge'
 or 'Control charge & discharge' for Predbat to be able to manage the battery for the saving session.
 

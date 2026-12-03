@@ -1905,7 +1905,7 @@ class Fetch:
             # the tariff before any saving/free/Axle session - a one-off free hour tomorrow is not what refilling
             # the battery costs
             self.rate_min_forward = self.rate_min_forward_calc(import_rates)
-            self.load_saving_slot(self.octopus_saving_slots, import_rates, export=False, rate_replicate=self.rate_import_replicated)
+            self.load_saving_slot(self.saving_slots_priced(), import_rates, export=False, rate_replicate=self.rate_import_replicated)
             self.load_free_slot(self.octopus_free_slots, import_rates, export=False, rate_replicate=self.rate_import_replicated)
             load_axle_slot(self, self.axle_sessions, import_rates, export=False, rate_replicate=self.rate_import_replicated)
             # Snapshot which minutes a saving/free/Axle session tagged "saving" here, before
@@ -1949,7 +1949,7 @@ class Fetch:
             self.rate_export_pre_saving = export_rates.copy()
             # For export tariff only load the saving session if enabled
             if self.rate_export_max > 0:
-                self.load_saving_slot(self.octopus_saving_slots, export_rates, export=True, rate_replicate=self.rate_export_replicated)
+                self.load_saving_slot(self.saving_slots_priced(), export_rates, export=True, rate_replicate=self.rate_export_replicated)
             load_axle_slot(self, self.axle_sessions, export_rates, export=True, rate_replicate=self.rate_export_replicated)
             # See the import block's equivalent comment above (GH#5050).
             self.rate_export_saving_minutes = {minute for minute, tag in self.rate_export_replicated.items() if tag == "saving"}
@@ -2079,6 +2079,10 @@ class Fetch:
         return force_replan
 
     def fetch_sensor_data_car_planning(self):
+        """
+        Plan each car's charging: Octopus Intelligent cars keep the slots Octopus gave them, cars with
+        car_charging_plan_enable off are not planned, and the rest are planned by Predbat when plugged in or charging.
+        """
         # Work out car plan?
         # Determine which cars are configured with Octopus Intelligent to avoid calling plan_car_charging for them
         iog_entity_id_config = self.get_arg("octopus_intelligent_slot", indirect=False)
@@ -2096,6 +2100,10 @@ class Fetch:
                     self.log("Car {} on Octopus Intelligent, active plan for charge".format(car_n))
                 else:
                     self.log("Car {} on Octopus Intelligent, no active plan".format(car_n))
+            elif not self.car_charging_plan_enable[car_n]:
+                # Nothing will start the charger from a Predbat plan, so planning one would only hold the battery for a
+                # charge that never comes. car_charging_now still holds it while the car is actually charging.
+                self.log("Car {} charging is not planned as car_charging_plan_enable is off".format(car_n))
             elif self.car_charging_planned[car_n] or self.car_charging_now[car_n]:
                 limit_percent = dp1(self.car_charging_limit[car_n] / self.car_charging_battery_size[car_n] * 100) if self.car_charging_battery_size[car_n] else 0
                 self.log(
@@ -4168,6 +4176,7 @@ class Fetch:
         self.car_charging_max_rate = [0.0 for c in range(max(self.num_cars, 1))]
         self.car_charging_slots = [[] for c in range(self.num_cars)]
         self.car_charging_exclusive = [False for c in range(self.num_cars)]
+        self.car_charging_plan_enable = [True for c in range(self.num_cars)]
 
         self.car_charging_planned_response = [str(response).lower() for response in self.get_arg("car_charging_planned_response", ["yes", "on", "enable", "true"])]
         self.car_charging_now_response = [str(response).lower() for response in self.get_arg("car_charging_now_response", ["yes", "on", "enable", "true", "charging"])]
@@ -4195,6 +4204,11 @@ class Fetch:
             self.car_charging_rate[car_n] = self.car_rate_capped(car_n, self.car_charging_rate[car_n])
             self.car_charging_limit[car_n] = dp3((float(self.get_arg("car_charging_limit", 100.0, index=car_n)) * self.car_charging_battery_size[car_n]) / 100.0)
             self.car_charging_exclusive[car_n] = self.get_arg("car_charging_exclusive", False, index=car_n)
+            # A bool default, so get_arg turns text ("false", "off", a switch reading "off") into True/False - with no
+            # default, bool("off") would read as on. A list shorter than num_cars still reads None past its end
+            # (resolve_arg warns "Out of range index"): those cars keep the default, on.
+            plan_enable = self.get_arg("car_charging_plan_enable", True, index=car_n)
+            self.car_charging_plan_enable[car_n] = True if plan_enable is None else bool(plan_enable)
         self.car_max_rate_save()
 
         if self.num_cars > 0:
