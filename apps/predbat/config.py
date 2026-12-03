@@ -917,6 +917,12 @@ CONFIG_ITEMS = [
         "default": 0,
     },
     {
+        "name": "octopus_saving_session_baseline",
+        "friendly_name": "Octopus Saving Session plan against baseline",
+        "type": "switch",
+        "default": False,
+    },
+    {
         "name": "octopus_intelligent_ignore_unplugged",
         "friendly_name": "Ignore Intelligent slots when car is unplugged",
         "type": "switch",
