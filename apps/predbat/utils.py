@@ -3105,7 +3105,7 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
     if drain > 0:
         drifted = list(start)
         left = drain
-        for i in passive_first:
+        for i in [n for n in passive_first if n < len(soc)]:
             take = min(left, max(drifted[i] - reserve[i], 0.0))
             drifted[i] -= take
             left -= take
