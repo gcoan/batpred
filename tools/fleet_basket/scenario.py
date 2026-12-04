@@ -135,6 +135,7 @@ def score(p, prediction):
     steps_charge = steps_export = 0
     export_planned = charge_planned = value_lost = 0.0
     prev = p.soc_kw
+    steps = []
     for idx, key in enumerate(sorted(states)):
         minute = idx * PREDICT_STEP
         new = socs.get(minute + PREDICT_STEP)
@@ -151,6 +152,7 @@ def score(p, prediction):
             else:
                 export_planned += -want
             if short > 0.01:
+                steps.append({"minute": p.minutes_now + minute, "kind": "charge" if want > 0 else "export", "planned_kwh": round(abs(want), 3), "short_kwh": round(short, 3), "inverter_soc": [round(x, 2) for x in soc]})
                 if want > 0:
                     short_charge += short
                     steps_charge += 1
@@ -170,6 +172,7 @@ def score(p, prediction):
         "forced_export_kwh": round(export_planned, 2),
         "forced_charge_kwh": round(charge_planned, 2),
         "export_income_at_risk_gbp": round(value_lost, 2),
+        "short_steps": steps,
     }
 
 
