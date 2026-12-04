@@ -17,6 +17,7 @@ The shortfall is open loop (no re-plans), so it overstates what a live system wo
 import argparse
 import collections
 import json
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +34,10 @@ def run_plans(args):
     variants = [parse_variant(v) for v in (args.variant or ["off=.:off", "on=.:on"])]
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    settings = {}
+    for item in args.set or []:
+        name, _, value = item.partition("=")
+        settings[name] = json.loads(value)
     jobs = [(dump, variant) for dump in args.dump for variant in variants]
 
     def run(job):
@@ -41,7 +46,7 @@ def run_plans(args):
         if result.exists():
             return
         cmd = [sys.executable, str(HERE / "plan_check.py"), str(Path(dump).resolve()), state, str(result)]
-        done = subprocess.run(cmd, cwd=str(tree / "coverage"), capture_output=True, text=True)
+        done = subprocess.run(cmd, cwd=str(tree / "coverage"), capture_output=True, text=True, env=dict(os.environ, BASKET_SET=json.dumps(settings)))
         if not result.exists():
             Path(str(result) + ".err").write_text((done.stdout + done.stderr)[-2000:])
 
@@ -119,6 +124,7 @@ def main():
     run.add_argument("--dump", action="append", required=True)
     run.add_argument("--out", required=True)
     run.add_argument("--variant", action="append", help="NAME=TREE:on|off (repeatable)")
+    run.add_argument("--set", action="append", help="NAME=JSON-VALUE: a Predbat setting to override for every dump (repeatable), as for basket.py")
     run.add_argument("--jobs", type=int, default=3)
     run.set_defaults(func=run_plans)
     score = sub.add_parser("score", help="compare the plans")

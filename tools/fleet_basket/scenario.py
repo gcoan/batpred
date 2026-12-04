@@ -198,7 +198,7 @@ def main():
         pv = p.pv_forecast_minute_step
         load = p.load_minutes_step
         prediction = Prediction(p, pv, pv, load, load)
-        prediction.run_prediction(p.charge_limit_best, p.charge_window_best, p.export_window_best, p.export_limits_best, False, end_record=p.end_record, save="best" if p.set_charge_low_power else "replay")
+        prediction.run_prediction(p.charge_limit_best, p.charge_window_best, p.export_window_best, p.export_limits_best, False, end_record=p.end_record, save="best" if (p.set_charge_low_power or p.set_export_low_power) else "replay")
         result = score(p, prediction)
         result.update(
             {
