@@ -60,6 +60,23 @@ python3 tools/fleet_basket/basket.py score --out /tmp/basket --baseline off
 income at risk), the number of scenarios over the threshold and the scenarios where a variant is worse than the baseline. Those
 last two lists are where to look for plans that need investigating.
 
+## Plans from real debug dumps
+
+`plan_all.py` plans each real dump with each variant and compares how deliverable the plans are, so the variants are judged from
+the same real state, whatever each day did. Nothing in the dump is replaced: its inverters, states of charge, rates, load and PV
+are the real ones. Blocks name which variant was live when each dump was taken, so the plans made while a variant was live sit next
+to what the other variants would have planned. `plan_check.py` plans a single dump.
+
+```bash
+python3 tools/fleet_basket/plan_all.py run --dump DUMP [--dump DUMP ...] --out /tmp/plans \
+    --variant off=.:off --variant level=../batpred-level:on --variant window=.:on
+python3 tools/fleet_basket/plan_all.py score --out /tmp/plans --baseline off \
+    --block level=20261129-1825 --block window=20261130-0930 --block off=20261202-0000
+```
+
+The shortfall is open loop, so it overstates what a live system sees after re-plans. It measures what the plan counted on, not what
+happened. To compare predicted with actual state of charge, use `tools/plan_accuracy.py`.
+
 ## Closed-loop replay of a real day
 
 `replay.py` replays a real day forwards with the debug dump taken before it and the Predbat log after it (see "Replaying a log
