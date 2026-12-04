@@ -23,6 +23,8 @@ from const import KEEP_TARGET_MIN_RATE, PREDICT_STEP, PV_SCENARIO_NOMINAL, PV_SC
 from utils import (
     derive_fleet_power_curves,
     fleet_charge_windows_ahead,
+    fleet_charge_window_gaps,
+    FLEET_CHARGE_SOON_MINUTES,
     fleet_limited_rate_curve,
     remove_intersecting_windows,
     rate_curve_function,
@@ -192,13 +194,14 @@ class Prediction(PredictionBatch):
             self.fleet_charge_fractions, self.fleet_discharge_fractions = (None, None)
             if getattr(base, "fleet_power_curves_enable", False):
                 inverters = getattr(base, "inverters", [])
-                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(inverters, self.soc_kw)
+                stages = fleet_charge_windows_ahead(getattr(base, "charge_window_best", None), base.minutes_now)
+                gaps = fleet_charge_window_gaps(getattr(base, "charge_window_best", None), base.minutes_now)
+                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(inverters, self.soc_kw, charge_soon=not gaps or gaps[0] <= FLEET_CHARGE_SOON_MINUTES)
                 if self.fleet_discharge_fractions is not None:
                     # Today's imbalance holds until the first charge window long enough to level the fleet; after each window the
                     # inverters are where all the charge so far leaves them (the most the windows allow, as the curves are made before the plans)
-                    stages = fleet_charge_windows_ahead(getattr(base, "charge_window_best", None), base.minutes_now)
                     self.fleet_stage_ends = [end for end, _ in stages]
-                    staged = [derive_fleet_power_curves(inverters, self.soc_kw, charge_minutes=minutes) for _, minutes in stages]
+                    staged = [derive_fleet_power_curves(inverters, self.soc_kw, charge_minutes=minutes, charge_soon=n + 1 >= len(gaps) or gaps[n + 1] <= FLEET_CHARGE_SOON_MINUTES) for n, (_, minutes) in enumerate(stages)]
                     self.fleet_charge_stages = [curve[0] for curve in staged]
                     self.fleet_discharge_stages = [curve[1] for curve in staged]
             self.battery_temperature = base.battery_temperature

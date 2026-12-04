@@ -3019,7 +3019,33 @@ def fleet_charge_windows_ahead(charge_windows, minutes_now, min_length=60):
     return stages
 
 
-def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, charge_minutes=None):
+FLEET_CHARGE_SOON_MINUTES = 90
+
+
+def fleet_charge_window_gaps(charge_windows, minutes_now, min_length=60):
+    """
+    The time before each of the windows that fleet_charge_windows_ahead() lists: minutes from now (or from the end of the
+    window before) until the window opens, 0 if it is open or follows straight on. A long gap means the fleet will have
+    drifted from the state it is in at the start of the gap, so the charge curve cannot rely on that state.
+    """
+    merged = []
+    for window in charge_windows or []:
+        if window["end"] <= minutes_now:
+            continue
+        if merged and window["start"] <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], window["end"])
+        else:
+            merged.append([window["start"], window["end"]])
+    gaps = []
+    previous_end = minutes_now
+    for start, end in merged:
+        if end - max(start, minutes_now) >= min_length:
+            gaps.append(max(start - previous_end, 0))
+            previous_end = end
+    return gaps
+
+
+def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, charge_minutes=None, charge_soon=True):
     """
     Build the aggregate battery power curves of a multi-inverter fleet from what each inverter can deliver at its own SoC (#830)
 
@@ -3082,7 +3108,10 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
     start_total = sum(start)
     # The charge curve starts from the same state: an inverter that the earlier windows filled drops out of the next one
     charge_from = start if charge_minutes else soc
-    charge_total = start_total if charge_minutes else soc_total
+    if not charge_soon:
+        # The next charge window is a long way off: the fleet will have run down towards its reserve by then
+        charge_from = [min(reserve[i], charge_from[i]) for i in members]
+    charge_total = sum(charge_from)
 
     charge_curve = {}
     discharge_curve = {}
