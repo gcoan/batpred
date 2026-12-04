@@ -3022,27 +3022,14 @@ def fleet_charge_windows_ahead(charge_windows, minutes_now, min_length=60):
 FLEET_CHARGE_SOON_MINUTES = 90
 
 
-def fleet_charge_window_gaps(charge_windows, minutes_now, min_length=60):
+def fleet_charge_opens_in(charge_windows, minute):
     """
-    The time before each of the windows that fleet_charge_windows_ahead() lists: minutes from now (or from the end of the
-    window before) until the window opens, 0 if it is open or follows straight on. A long gap means the fleet will have
-    drifted from the state it is in at the start of the gap, so the charge curve cannot rely on that state.
+    Minutes from this minute until the next charge window of any length is open, 0 if one is open now, None if there is none.
+    A long wait means the fleet will have drifted from its state at this minute before it charges, so a charge curve built
+    from that state would be wrong.
     """
-    merged = []
-    for window in charge_windows or []:
-        if window["end"] <= minutes_now:
-            continue
-        if merged and window["start"] <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], window["end"])
-        else:
-            merged.append([window["start"], window["end"]])
-    gaps = []
-    previous_end = minutes_now
-    for start, end in merged:
-        if end - max(start, minutes_now) >= min_length:
-            gaps.append(max(start - previous_end, 0))
-            previous_end = end
-    return gaps
+    waits = [max(window["start"] - minute, 0) for window in charge_windows or [] if window["end"] > minute]
+    return min(waits) if waits else None
 
 
 def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, charge_minutes=None, charge_soon=True):

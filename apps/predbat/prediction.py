@@ -23,7 +23,7 @@ from const import KEEP_TARGET_MIN_RATE, PREDICT_STEP, PV_SCENARIO_NOMINAL, PV_SC
 from utils import (
     derive_fleet_power_curves,
     fleet_charge_windows_ahead,
-    fleet_charge_window_gaps,
+    fleet_charge_opens_in,
     FLEET_CHARGE_SOON_MINUTES,
     fleet_limited_rate_curve,
     remove_intersecting_windows,
@@ -195,13 +195,13 @@ class Prediction(PredictionBatch):
             if getattr(base, "fleet_power_curves_enable", False):
                 inverters = getattr(base, "inverters", [])
                 stages = fleet_charge_windows_ahead(getattr(base, "charge_window_best", None), base.minutes_now)
-                gaps = fleet_charge_window_gaps(getattr(base, "charge_window_best", None), base.minutes_now)
-                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(inverters, self.soc_kw, charge_soon=not gaps or gaps[0] <= FLEET_CHARGE_SOON_MINUTES)
+                charge_windows = getattr(base, "charge_window_best", None)
+                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(inverters, self.soc_kw, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now))
                 if self.fleet_discharge_fractions is not None:
                     # Today's imbalance holds until the first charge window long enough to level the fleet; after each window the
                     # inverters are where all the charge so far leaves them (the most the windows allow, as the curves are made before the plans)
                     self.fleet_stage_ends = [end for end, _ in stages]
-                    staged = [derive_fleet_power_curves(inverters, self.soc_kw, charge_minutes=minutes, charge_soon=n + 1 >= len(gaps) or gaps[n + 1] <= FLEET_CHARGE_SOON_MINUTES) for n, (_, minutes) in enumerate(stages)]
+                    staged = [derive_fleet_power_curves(inverters, self.soc_kw, charge_minutes=minutes, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now + end)) for end, minutes in stages]
                     self.fleet_charge_stages = [curve[0] for curve in staged]
                     self.fleet_discharge_stages = [curve[1] for curve in staged]
             self.battery_temperature = base.battery_temperature
@@ -566,6 +566,14 @@ class Prediction(PredictionBatch):
             end_socs = export_end_soc_from_series(predict_soc, export_window, self.minutes_now, export_limits)
             self.prediction_cache_export_end[key] = end_socs
         return end_socs
+
+    def fleet_charge_soon(self, charge_windows, minute):
+        """
+        True if a charge window is open at this minute or opens soon (or there is none to wait for), so the fleet will still be
+        near the state it has at this minute when it charges. If not, it will have run down by then.
+        """
+        wait = fleet_charge_opens_in(charge_windows, minute)
+        return wait is None or wait <= FLEET_CHARGE_SOON_MINUTES
 
     def fleet_stage(self, minute):
         """
