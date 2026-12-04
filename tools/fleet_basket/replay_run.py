@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import prediction as prediction_module  # noqa: E402
 import tests.replay_forward as rf  # noqa: E402
 from const import PREDICT_STEP  # noqa: E402
-from inverter_model import getv, move_soc, setv  # noqa: E402
+from inverter_model import fit_total, getv, move_soc, setv  # noqa: E402
 from prediction import Prediction  # noqa: E402
 
 yaml_file, log_file, until, out = sys.argv[1:5]
@@ -44,9 +44,8 @@ def physical(my_predbat, soc_kw, soc_new, minutes, forced=False):
     if "soc" not in fleet_state:
         fleet_state["soc"] = [getv(i, "soc_kw") for i in inverters]
     soc = fleet_state["soc"]
-    listed = sum(soc)
-    if listed > 0 and abs(listed - soc_kw) > 0.05:
-        soc = [x * soc_kw / listed for x in soc]
+    if abs(sum(soc) - soc_kw) > 0.05:
+        soc = fit_total(soc, [getv(i, "soc_max") for i in inverters], [getv(i, "reserve") for i in inverters], soc_kw)
     soc, short = move_soc(
         soc_new - soc_kw,
         soc,

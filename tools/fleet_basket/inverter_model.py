@@ -64,3 +64,21 @@ def move_soc(want, soc, cap, reserve, rate_charge, rate_discharge, minutes, loss
         moved = [shared[i] for i in members]
         moved[PASSIVE_FIRST_INDEX] = first
     return [soc[i] - moved[i] for i in members], max(-want - sum(moved), 0.0)
+
+
+def fit_total(soc, cap, reserve, target):
+    """
+    Bring the inverters' states of charge to a total of target kWh, giving or taking the difference in proportion to each inverter's
+    room (capacity less its charge, or its charge less its reserve), so none goes above its capacity or below its reserve.
+    Used to put the model back on the plan's own state of charge after a shortfall; scaling every inverter by the same factor
+    would push a full inverter above its capacity. Returns the new states of charge.
+    """
+    diff = target - sum(soc)
+    members = range(len(soc))
+    if diff >= 0:
+        room = [max(cap[i] - soc[i], 0.0) for i in members]
+        moved = _share_by_weight(diff, room, room)
+        return [soc[i] + moved[i] for i in members]
+    room = [max(soc[i] - reserve[i], 0.0) for i in members]
+    moved = _share_by_weight(-diff, room, room)
+    return [soc[i] - moved[i] for i in members]

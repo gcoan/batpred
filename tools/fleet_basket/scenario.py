@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import tests.test_single_debug as tsd  # noqa: E402
 from const import PREDICT_STEP  # noqa: E402
-from inverter_model import move_soc, setv  # noqa: E402
+from inverter_model import fit_total, move_soc, setv  # noqa: E402
 from prediction import Prediction  # noqa: E402
 from rates import TARIFFS  # noqa: E402
 
@@ -161,9 +161,8 @@ def score(p, prediction):
                     steps_export += 1
                     value_lost += short * p.battery_loss_discharge * p.rate_export.get(p.minutes_now + minute, 0.0) / 100.0
         # the plan's own state of charge is the reference, so put the model back on it when it has drifted
-        total = sum(soc)
-        if total > 0 and abs(total - new) > 0.05:
-            soc = [x * new / total for x in soc]
+        if abs(sum(soc) - new) > 0.05:
+            soc = fit_total(soc, cap, res, new)
     return {
         "short_charge_kwh": round(short_charge, 2),
         "short_export_kwh": round(short_export, 2),

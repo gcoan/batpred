@@ -54,6 +54,16 @@ def test_passive_order():
     check("with the third at reserve the first two share 75 and 25", close(soc[0], 4.4) and close(soc[1], 4.8) and close(soc[2], 0.4) and short == 0.0)
 
 
+def test_fit_total():
+    """Putting the model back on the plan's total keeps every inverter within its capacity and reserve"""
+    soc = inverter_model.fit_total([9.5, 5.0, 8.19], [9.5, 10, 8.19], [0.4] * 3, 24.0)
+    check("a full inverter is not pushed above its capacity", soc[0] <= 9.5 + 1e-9 and soc[2] <= 8.19 + 1e-9 and close(sum(soc), 24.0))
+    soc = inverter_model.fit_total([5.0, 0.4, 3.0], [10] * 3, [0.4] * 3, 4.0)
+    check("an inverter at its reserve is not taken below it", soc[1] >= 0.4 - 1e-9 and close(sum(soc), 4.0))
+    soc = inverter_model.fit_total([5.0, 5.0], [10, 10], [0.4, 0.4], 100.0)
+    check("a total beyond the capacity stops at full", close(sum(soc), 20.0))
+
+
 def test_tariffs_and_parser():
     """Every tariff has 48 half-hourly rates and variants parse"""
     check("every tariff is 48 slots", all(len(imp) == 48 and len(exp) == 48 for imp, exp in TARIFFS.values()))
@@ -65,5 +75,6 @@ test_forced_export_by_rate()
 test_rate_limit_shortfall()
 test_charge_full_inverter()
 test_passive_order()
+test_fit_total()
 test_tariffs_and_parser()
 sys.exit(1 if failed else 0)
