@@ -219,4 +219,5 @@ def main():
     runpy.run_path(os.path.join("..", "apps", "predbat", "unit_test.py"), run_name="__main__")
 
 
-main()
+if __name__ == "__main__":
+    main()
