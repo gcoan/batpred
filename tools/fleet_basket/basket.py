@@ -70,6 +70,10 @@ def run_basket(args):
     variants = [parse_variant(v) for v in (args.variant or ["off=.:off", "on=.:on"])]
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    settings = {}
+    for item in args.set or []:
+        name, _, value = item.partition("=")
+        settings[name] = json.loads(value)
     jobs = list(itertools.product(args.dump, pick(args.tariffs, TARIFFS), pick(args.seasons, SEASONS), pick(args.fleets, FLEETS), pick(args.starts, STARTS), variants))
 
     def run(job):
@@ -78,7 +82,8 @@ def run_basket(args):
         if result.exists():
             return
         cmd = [sys.executable, str(HERE / "scenario.py"), str(Path(dump).resolve()), tariff, season, fleet, start, state, str(result)]
-        done = subprocess.run(cmd, cwd=str(tree / "coverage"), capture_output=True, text=True)
+        env = dict(os.environ, BASKET_SET=json.dumps(settings))
+        done = subprocess.run(cmd, cwd=str(tree / "coverage"), capture_output=True, text=True, env=env)
         if not result.exists():
             Path(str(result) + ".err").write_text((done.stdout + done.stderr)[-2000:])
 
@@ -159,6 +164,7 @@ def main():
     run.add_argument("--seasons", help="comma separated subset of: " + ", ".join(SEASONS))
     run.add_argument("--fleets", help="comma separated subset of: " + ", ".join(FLEETS))
     run.add_argument("--starts", help="comma separated subset of: " + ", ".join(STARTS))
+    run.add_argument("--set", action="append", help="NAME=JSON-VALUE: a Predbat setting to override in every scenario, for example set_charge_low_power=true or best_soc_max=15 (repeatable)")
     run.set_defaults(func=run_basket)
     score = sub.add_parser("score", help="summarise the results")
     score.add_argument("--out", required=True)

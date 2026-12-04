@@ -184,6 +184,8 @@ def main():
         p.load_user_config()
         tsd.load_debug_dump(p, debug_file)
         p.fleet_power_curves_enable = variant == "on"
+        for name, value in json.loads(os.environ.get("BASKET_SET", "{}")).items():
+            setattr(p, name, value)
         p.prediction_kernel_enable = True
         p.plan_debug = False
         p.debug_enable = False
@@ -196,7 +198,7 @@ def main():
         pv = p.pv_forecast_minute_step
         load = p.load_minutes_step
         prediction = Prediction(p, pv, pv, load, load)
-        prediction.run_prediction(p.charge_limit_best, p.charge_window_best, p.export_window_best, p.export_limits_best, False, end_record=p.end_record, save="replay")
+        prediction.run_prediction(p.charge_limit_best, p.charge_window_best, p.export_window_best, p.export_limits_best, False, end_record=p.end_record, save="best" if p.set_charge_low_power else "replay")
         result = score(p, prediction)
         result.update(
             {

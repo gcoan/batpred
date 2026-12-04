@@ -43,6 +43,9 @@ python3 tools/fleet_basket/basket.py run --dump coverage/debug/predbat_debug_202
 python3 tools/fleet_basket/basket.py score --out /tmp/basket
 ```
 
+`--set NAME=JSON` overrides a Predbat setting in every scenario, for example `--set best_soc_max=18 --set set_charge_low_power=true` for partial
+charge targets with low-power charging (the replay then runs as `best`, as the planner does, so the slower charge is what is scored).
+
 By default `run` compares `fleet_power_curves_enable` off and on in the current checkout. Add `--dump` for more start times (each
 dump is a different time of day and day), and `--tariffs`, `--seasons`, `--fleets` and `--starts` to run a subset. Results already in
 `--out` are kept, so an interrupted run carries on. The basket is 96 scenarios per dump and variant (six tariffs, two seasons, four fleets, two
