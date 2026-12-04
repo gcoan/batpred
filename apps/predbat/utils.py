@@ -3032,7 +3032,7 @@ def fleet_charge_opens_in(charge_windows, minute):
     return min(waits) if waits else None
 
 
-def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, charge_minutes=None, charge_soon=True):
+def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, charge_minutes=None, charge_soon=True, drain=0.0, passive_first=()):
     """
     Build the aggregate battery power curves of a multi-inverter fleet from what each inverter can deliver at its own SoC (#830)
 
@@ -3100,13 +3100,31 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
         charge_from = [min(reserve[i], charge_from[i]) for i in members]
     charge_total = sum(charge_from)
 
+    # Before the first export the house runs the fleet down: the inverters that supply it passively (passive_first) go first
+    drifted = start
+    if drain > 0:
+        drifted = list(start)
+        left = drain
+        for i in passive_first:
+            take = min(left, max(drifted[i] - reserve[i], 0.0))
+            drifted[i] -= take
+            left -= take
+        if left > 0:
+            moved = _share_by_weight(left, [max(drifted[i] - reserve[i], 0.0) for i in members], rate_discharge)
+            drifted = [drifted[i] - moved[i] for i in members]
+    drifted_total = sum(drifted)
+
     charge_curve = {}
     discharge_curve = {}
     for pc in range(101):
         target = cap_total * pc / 100.0
 
         # Discharge: down from the starting state (today's, or after a charge), or up from it if the target is above
-        if target <= start_total:
+        if drain > 0 and target <= drifted_total:
+            room = [max(drifted[i] - reserve[i], 0.0) for i in members]
+            moved = _share_by_weight(drifted_total - target, room, rate_discharge)
+            level = [drifted[i] - moved[i] for i in members]
+        elif target <= start_total:
             room = [max(start[i] - reserve[i], 0.0) for i in members]
             moved = _share_by_weight(start_total - target, room, rate_discharge)
             level = [start[i] - moved[i] for i in members]
