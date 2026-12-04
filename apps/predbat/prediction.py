@@ -198,7 +198,9 @@ class Prediction(PredictionBatch):
                     # inverters are where all the charge so far leaves them (the most the windows allow, as the curves are made before the plans)
                     stages = fleet_charge_windows_ahead(getattr(base, "charge_window_best", None), base.minutes_now)
                     self.fleet_stage_ends = [end for end, _ in stages]
-                    self.fleet_discharge_stages = [derive_fleet_power_curves(inverters, self.soc_kw, charge_minutes=minutes)[1] for _, minutes in stages]
+                    staged = [derive_fleet_power_curves(inverters, self.soc_kw, charge_minutes=minutes) for _, minutes in stages]
+                    self.fleet_charge_stages = [curve[0] for curve in staged]
+                    self.fleet_discharge_stages = [curve[1] for curve in staged]
             self.battery_temperature = base.battery_temperature
             self.battery_temperature_prediction = base.battery_temperature_prediction
             self.battery_rate_max_scaling = base.battery_rate_max_scaling
@@ -586,7 +588,8 @@ class Prediction(PredictionBatch):
             )
             if getattr(self, "fleet_charge_fractions", None) is not None:
                 discharge_fractions = self.fleet_discharge_stages[stage - 1] if stage else self.fleet_discharge_fractions
-                curves = (fleet_limited_rate_curve(curves[0], self.fleet_charge_fractions), fleet_limited_rate_curve(curves[1], discharge_fractions))
+                charge_fractions = self.fleet_charge_stages[stage - 1] if stage else self.fleet_charge_fractions
+                curves = (fleet_limited_rate_curve(curves[0], charge_fractions), fleet_limited_rate_curve(curves[1], discharge_fractions))
             memo[key] = curves
         return curves
 

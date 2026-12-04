@@ -3080,6 +3080,9 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
     if charge_minutes:
         start = _charge_for_minutes(soc, cap, rate_charge, charge_taper, charge_minutes, percent)
     start_total = sum(start)
+    # The charge curve starts from the same state: an inverter that the earlier windows filled drops out of the next one
+    charge_from = start if charge_minutes else soc
+    charge_total = start_total if charge_minutes else soc_total
 
     charge_curve = {}
     discharge_curve = {}
@@ -3098,13 +3101,13 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
         power = sum(rate_discharge[i] * discharge_taper.get(percent(level[i], cap[i]), 1.0) for i in members if rate_discharge[i] > 0 and level[i] > reserve[i] + 1e-6)
         discharge_curve[pc] = power / sum_discharge
 
-        # Charge: up from today's state, or from an emptied fleet below it
-        if target >= soc_total:
-            room = [max(cap[i] - soc[i], 0.0) for i in members]
-            moved = _share_by_weight(target - soc_total, room, rate_charge)
-            level = [soc[i] + moved[i] for i in members]
+        # Charge: up from today's state (after the earlier charge windows, for a later stage), or from an emptied fleet below it
+        if target >= charge_total:
+            room = [max(cap[i] - charge_from[i], 0.0) for i in members]
+            moved = _share_by_weight(target - charge_total, room, rate_charge)
+            level = [charge_from[i] + moved[i] for i in members]
         else:
-            empty = [min(reserve[i], soc[i]) for i in members]
+            empty = [min(reserve[i], charge_from[i]) for i in members]
             room = [max(cap[i] - empty[i], 0.0) for i in members]
             moved = _share_by_weight(max(target - sum(empty), 0.0), room, rate_charge)
             level = [empty[i] + moved[i] for i in members]
