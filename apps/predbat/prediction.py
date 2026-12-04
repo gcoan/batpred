@@ -24,7 +24,7 @@ from utils import (
     derive_fleet_power_curves,
     fleet_charge_windows_ahead,
     fleet_charge_opens_in,
-    FLEET_CHARGE_SOON_MINUTES,
+    FLEET_CHARGE_SOON_INTERVALS,
     fleet_limited_rate_curve,
     remove_intersecting_windows,
     rate_curve_function,
@@ -192,10 +192,12 @@ class Prediction(PredictionBatch):
             self.battery_charge_rate_grid, self.battery_discharge_rate_grid = base.rate_grids()
             # Several inverters: what the fleet can deliver at each aggregate SoC from where its inverters are now (#830)
             self.fleet_charge_fractions, self.fleet_discharge_fractions = (None, None)
+            self.fleet_soon_minutes = 0
             if getattr(base, "fleet_power_curves_enable", False):
                 inverters = getattr(base, "inverters", [])
                 stages = fleet_charge_windows_ahead(getattr(base, "charge_window_best", None), base.minutes_now)
                 charge_windows = getattr(base, "charge_window_best", None)
+                self.fleet_soon_minutes = getattr(base, "fleet_soon_intervals", FLEET_CHARGE_SOON_INTERVALS) * base.plan_interval_minutes
                 self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(inverters, self.soc_kw, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now))
                 if self.fleet_discharge_fractions is not None:
                     # Today's imbalance holds until the first charge window long enough to level the fleet; after each window the
@@ -573,7 +575,7 @@ class Prediction(PredictionBatch):
         near the state it has at this minute when it charges. If not, it will have run down by then.
         """
         wait = fleet_charge_opens_in(charge_windows, minute)
-        return wait is None or wait <= FLEET_CHARGE_SOON_MINUTES
+        return wait is None or wait <= self.fleet_soon_minutes
 
     def fleet_stage(self, minute):
         """

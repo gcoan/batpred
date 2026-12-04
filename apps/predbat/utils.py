@@ -3019,7 +3019,7 @@ def fleet_charge_windows_ahead(charge_windows, minutes_now, min_length=60):
     return stages
 
 
-FLEET_CHARGE_SOON_MINUTES = 90
+FLEET_CHARGE_SOON_INTERVALS = 3  # In plan intervals: a window opening sooner than this counts as starting from the state the fleet is in now
 
 
 def fleet_charge_opens_in(charge_windows, minute):
