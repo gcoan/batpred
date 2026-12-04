@@ -3032,7 +3032,7 @@ def fleet_charge_opens_in(charge_windows, minute):
     return min(waits) if waits else None
 
 
-def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, charge_minutes=None, charge_soon=True, drain=0.0, passive_first=()):
+def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, charge_minutes=None, charge_soon=True, drain=0.0, demand_sequence=()):
     """
     Build the aggregate battery power curves of a multi-inverter fleet from what each inverter can deliver at its own SoC (#830)
 
@@ -3100,16 +3100,23 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
         charge_from = [min(reserve[i], charge_from[i]) for i in members]
     charge_total = sum(charge_from)
 
-    # Before the first export the house runs the fleet down: the inverters that supply it passively (passive_first) go first
+    # Before the first export the house runs the fleet down. demand_sequence says in what order: inverters with the lowest
+    # sequence number supply the load first, in the proportions of their rates, and the next sequence takes over once those are at reserve
     drifted = start
-    if drain > 0:
+    if drain > 0 and demand_sequence:
         drifted = list(start)
         left = drain
-        for i in [n for n in passive_first if n < len(soc)]:
-            take = min(left, max(drifted[i] - reserve[i], 0.0))
-            drifted[i] -= take
-            left -= take
-        if left > 0:
+        count = len(soc)
+        listed = [entry for entry in demand_sequence if 0 <= entry["inverter_num"] < count]
+        for level in sorted({entry["sequence"] for entry in listed}):
+            weights = [0.0] * count
+            for entry in listed:
+                if entry["sequence"] == level:
+                    weights[entry["inverter_num"]] = max(float(entry.get("rate", 100)), 0.0)
+            moved = _share_by_weight(left, [max(drifted[i] - reserve[i], 0.0) if weights[i] > 0 else 0.0 for i in members], weights)
+            drifted = [drifted[i] - moved[i] for i in members]
+            left -= sum(moved)
+        if left > 1e-9:
             moved = _share_by_weight(left, [max(drifted[i] - reserve[i], 0.0) for i in members], rate_discharge)
             drifted = [drifted[i] - moved[i] for i in members]
     drifted_total = sum(drifted)

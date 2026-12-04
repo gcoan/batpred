@@ -198,22 +198,22 @@ class Prediction(PredictionBatch):
                 stages = fleet_charge_windows_ahead(getattr(base, "charge_window_best", None), base.minutes_now)
                 charge_windows = getattr(base, "charge_window_best", None)
                 self.fleet_soon_minutes = getattr(base, "fleet_soon_intervals", FLEET_CHARGE_SOON_INTERVALS) * base.plan_interval_minutes
-                passive_first = tuple(getattr(base, "fleet_passive_first", ()))
+                demand_sequence = list(getattr(base, "fleet_demand_sequence", None) or [])
                 export_windows = getattr(base, "export_window_best", None)
 
                 def fleet_drain(offset):
                     # kWh the house takes from the fleet between this offset and the next export window opening, if that is a while off
                     wait = fleet_charge_opens_in(export_windows, base.minutes_now + offset)
-                    if not passive_first or wait is None or wait <= self.fleet_soon_minutes:
+                    if not demand_sequence or wait is None or wait <= self.fleet_soon_minutes:
                         return 0.0
                     return sum(max(load_minutes_step.get(m, 0) - pv_forecast_minute_step.get(m, 0), 0) for m in range(offset, offset + wait, 5))
 
-                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(inverters, self.soc_kw, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now), drain=fleet_drain(0), passive_first=passive_first)
+                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(inverters, self.soc_kw, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now), drain=fleet_drain(0), demand_sequence=demand_sequence)
                 if self.fleet_discharge_fractions is not None:
                     # Today's imbalance holds until the first charge window long enough to level the fleet; after each window the
                     # inverters are where all the charge so far leaves them (the most the windows allow, as the curves are made before the plans)
                     self.fleet_stage_ends = [end for end, _ in stages]
-                    staged = [derive_fleet_power_curves(inverters, self.soc_kw, charge_minutes=minutes, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now + end), drain=fleet_drain(end), passive_first=passive_first) for end, minutes in stages]
+                    staged = [derive_fleet_power_curves(inverters, self.soc_kw, charge_minutes=minutes, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now + end), drain=fleet_drain(end), demand_sequence=demand_sequence) for end, minutes in stages]
                     self.fleet_charge_stages = [curve[0] for curve in staged]
                     self.fleet_discharge_stages = [curve[1] for curve in staged]
             self.battery_temperature = base.battery_temperature
