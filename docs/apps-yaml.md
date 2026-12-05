@@ -3068,6 +3068,7 @@ demand_discharge_sequence:
 ```
 
   The sequence only changes the plan when an inverter runs down before the export, so with charging just before each export it makes no difference. It is worked out per slot from the energy, not the power, so it can't show a second inverter helping with a load above the first one's rate.
+
 - **battery_rate_grid_history_days** - how many days of history the first scan reads (default 28). A long first read bypasses Predbat's history cache, so it does not keep that much history in memory afterwards.
 - **battery_rate_grid_scan_days** - how many days each daily scan reads (default 2).
 
