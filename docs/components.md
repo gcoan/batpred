@@ -881,7 +881,7 @@ Sign up with my referral code here: <https://vpp.axle.energy/landing/grid?ref=R-
 
 *Please note you are not allowed to be on Octoplus at the same time, so contact Octopus if you need to be removed from this scheme.*
 
-Select control my battery for 'Events Only'.
+In the Axle app, choose 'Self Despatch' (recommended) or 'Events Only' for how Axle controls your battery, not 'Optimiser'. See [who controls your inverter during an Axle event](energy-rates.md#who-controls-your-inverter-during-an-axle-event).
 
 #### When to enable (axle)
 
@@ -909,7 +909,6 @@ See [Axle VPP](energy-rates.md#axle-vpp) for which batteries Axle supports, how 
 | `pence_per_kwh` | Integer | No | 100 | `axle_pence_per_kwh` | Payment rate in pence per kWh for VPP events |
 | `automatic` | Bool | No | true | `axle_automatic` | When enabled use the default Axle event entity name (**binary_sensor.predbat_axle_event**) |
 | `control` | Bool | No | false | `axle_control` | When enabled puts Predbat into Read-Only mode during Axle events. Only needed if Axle controls your inverter itself; see [who controls your inverter during an Axle event](energy-rates.md#who-controls-your-inverter-during-an-axle-event) |
-| - | String | No | `binary_sensor.predbat_axle_event` | `axle_session` | Set in `apps.yaml` only. Lets you choose a different name for the Axle event binary sensor instead of using **axle_automatic** |
 
 #### How to get your API credentials (axle)
 

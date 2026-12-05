@@ -724,7 +724,7 @@ The forecast is only applied to your Agile import/export rates, not to gas or to
 Axle connects to your inverter rather than your battery, and the list of brands it works with keeps growing. Check [Axle's list of supported batteries](https://vpp.axle.energy/batteries) to see whether yours is included.
 If you sign up to the Axle VPP service, Predbat can automatically retrieve details of the Axle event and include the necessary export within the Predbat plan.
 
-You should sign up for the Axle 'Events Only' service, not 'Full Control' which provides a service similar to Predbat (except not as good of course !)
+When you sign up, the Axle app asks how it should control your battery: 'Optimiser', 'Events Only' or 'Self Despatch'. Don't choose 'Optimiser', which provides a service similar to Predbat (except not as good of course !). 'Self Despatch' is recommended, and 'Events Only' also works; see [who controls your inverter during an Axle event](#who-controls-your-inverter-during-an-axle-event).
 
 Once signed up to Axle, Predbat's [Axle Energy VPP component](components.md#axle-energy-vpp-axle) polls the Axle API to obtain details of future events and add Axle event details to **binary_sensor.predbat_axle_event**.
 
@@ -732,16 +732,16 @@ During an Axle export event, **axle_pence_per_kwh** is added to both your export
 
 The same boost is applied to every tariff in the [tariff comparison](compare.md#running-a-comparison), so an Axle event doesn't make your current tariff look better than the others.
 
-To use the Axle VPP service only **axle_api_key** is required to be configured in `apps.yaml`. The other options (**axle_pence_per_kwh**, **axle_automatic**, **axle_session** and **axle_control**) are optional and are described in the [Axle component's configuration options](components.md#configuration-options-axle).
+To use the Axle VPP service only **axle_api_key** is required to be configured in `apps.yaml`. The other options (**axle_pence_per_kwh**, **axle_automatic** and **axle_control**) are optional and are described in the [Axle component's configuration options](components.md#configuration-options-axle).
 
 ### Who controls your inverter during an Axle event
 
 Only one system should control your inverter during an event. There are two ways to set this up:
 
-- **Recommended: let Predbat do the export.** Choose the self-dispatch option in your Axle account settings, so Axle tells Predbat about the event but doesn't send its own commands to your inverter. Leave **axle_control** at its default of `false`.
+- **Recommended: let Predbat do the export.** In the Axle app, choose 'Self Despatch' rather than 'Events Only' or 'Optimiser', so Axle tells Predbat about the event but doesn't send its own commands to your inverter. Leave **axle_control** at its default of `false`.
 Predbat then plans and carries out the export itself, valuing it at the Axle event price, and there's nothing else trying to control the inverter.
-- **Alternative: let Axle do the export.** If Axle controls your inverter during events, set **axle_control** to `true`. Predbat then goes into Read-Only mode for the duration of each Axle event, so the two don't fight over the inverter, and the Predbat status shows "Read-Only (Axle)".
-This was the only option before Axle offered self-dispatch. Be aware that Axle doesn't always hand control of your inverter back straight away when an event finishes: its own settings can stay in place for a while after the end, when Predbat has already resumed control, so the two can still clash.
+- **Alternative: let Axle do the export.** If you choose 'Events Only', Axle controls your inverter during events, so set **axle_control** to `true`. Predbat then goes into Read-Only mode for the duration of each Axle event, so the two don't fight over the inverter, and the Predbat status shows "Read-Only (Axle)".
+This was the only option before Axle offered Self Despatch. Be aware that Axle doesn't always hand control of your inverter back straight away when an event finishes: its own settings can stay in place for a while after the end, when Predbat has already resumed control, so the two might still clash.
 
 Energy usage during an event:
 
