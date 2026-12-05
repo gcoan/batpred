@@ -10,9 +10,11 @@
 
 from types import SimpleNamespace
 
-from const import PREDICT_STEP
+from const import PREDICT_STEP, PV_SCENARIO_NOMINAL
 from prediction import Prediction
-from utils import derive_fleet_power_curves, describe_fleet_fractions, fleet_charge_opens_in, fleet_charge_windows_ahead, fleet_curves_cached, parse_demand_sequence
+from tests.test_infra import reset_inverter, reset_rates
+from tests.test_kernel_parity import dual_run, kernel_available, make_step_data, restore_scenario_state, snapshot_scenario_state
+from utils import _share_by_weight, derive_fleet_power_curves, describe_fleet_fractions, fleet_charge_opens_in, fleet_charge_windows_ahead, fleet_curves_cached, parse_demand_sequence
 
 
 def _inverter(soc, cap, reserve_percent=4, rate_kw=2.6):
@@ -191,6 +193,28 @@ def test_fleet_power_curves_prediction(my_predbat):
         print("ERROR: The discharge should be limited before the charge window and not after it, got {} and {} against {}".format(window_prediction.rate_curves(10, 0)[1][10], window_prediction.rate_curves(10, 300)[1][10], plain_discharge[10]))
         failed = True
     my_predbat.charge_window_best, my_predbat.minutes_now = saved_windows
+
+    # The house runs the fleet down before an export that is a long way off, in the order of demand_discharge_sequence: here the first inverter first
+    saved_drain = (getattr(my_predbat, "export_window_best", None), getattr(my_predbat, "fleet_demand_sequence", []))
+    my_predbat.inverters = fleet([8.0, 8.0])
+    my_predbat.soc_kw = 16.0
+    my_predbat.fleet_power_curves_enable = True
+    my_predbat.fleet_demand_sequence = [{"inverter_num": 0, "sequence": 0, "weight": 100.0}, {"inverter_num": 1, "sequence": 1, "weight": 100.0}]
+    my_predbat.export_window_best = [{"start": my_predbat.minutes_now + 480, "end": my_predbat.minutes_now + 540}]
+    far = Prediction(my_predbat, pv_step, pv_step, load_step, load_step)
+    my_predbat.export_window_best = [{"start": my_predbat.minutes_now + 60, "end": my_predbat.minutes_now + 120}]
+    near = Prediction(my_predbat, pv_step, pv_step, load_step, load_step)
+    my_predbat.fleet_demand_sequence = []
+    my_predbat.export_window_best = [{"start": my_predbat.minutes_now + 480, "end": my_predbat.minutes_now + 540}]
+    unordered = Prediction(my_predbat, pv_step, pv_step, load_step, load_step)
+    # 96 five minute steps of 0.1 kWh with no solar before the export
+    if abs(far.fleet_stage_info[0][3] - 9.6) > 1e-6 or near.fleet_stage_info[0][3] != 0.0 or unordered.fleet_stage_info[0][3] != 0.0:
+        print("ERROR: The house should drain 9.6 kWh before an export 8 hours off and none before one 1 hour off or with no sequence, got {} {} {}".format(far.fleet_stage_info[0][3], near.fleet_stage_info[0][3], unordered.fleet_stage_info[0][3]))
+        failed = True
+    if far.rate_curves(10)[1] == near.rate_curves(10)[1] or near.rate_curves(10)[1] != unordered.rate_curves(10)[1]:
+        print("ERROR: The drain should change the discharge curve only for the export that is far off with a sequence")
+        failed = True
+    my_predbat.export_window_best, my_predbat.fleet_demand_sequence = saved_drain
     if uneven_charge[75] > rate * 1.01:
         print("ERROR: With one inverter full only one inverter's charge rate should remain at 75%, got {} against {}".format(uneven_charge[75], rate))
         failed = True
@@ -293,6 +317,31 @@ def test_fleet_demand_sequence(my_predbat):
         if describe_fleet_fractions(discharge) != expected:
             print("ERROR: Draining {} kWh in sequence should give {} but got {}".format(drain, expected, describe_fleet_fractions(discharge)))
             failed = True
+    # Inverter 1 is not listed: it is drained last, once the listed inverters are at reserve. Inverter 2 gives 7.6 kWh and inverter 0 the next 7.6,
+    # so draining 16 kWh leaves inverter 1 supplying the other 0.8 kWh and holding 7.2 kWh, which is only one inverter's rate between 5% and 26%
+    partial = [{"inverter_num": 2, "sequence": 0, "weight": 100}, {"inverter_num": 0, "sequence": 1, "weight": 75}]
+    _, discharge = derive_fleet_power_curves(inverters, 24, drain=16.0, demand_sequence=partial)
+    if describe_fleet_fractions(discharge) != "0-4% 0.0, 5-26% 0.33":
+        print("ERROR: An inverter missing from the sequence should be drained last, got {}".format(describe_fleet_fractions(discharge)))
+        failed = True
+    # Draining more than the listed inverters hold takes the rest from the unlisted one, as listing it would
+    _, listed_last = derive_fleet_power_curves(inverters, 24, drain=20.0, demand_sequence=sequence)
+    _, unlisted_last = derive_fleet_power_curves(inverters, 24, drain=20.0, demand_sequence=partial)
+    if describe_fleet_fractions(listed_last) != describe_fleet_fractions(unlisted_last):
+        print("ERROR: Draining past the listed inverters should end as if the unlisted one were listed: {} against {}".format(describe_fleet_fractions(unlisted_last), describe_fleet_fractions(listed_last)))
+        failed = True
+    # Inverters at the same level share the drain by weight, and one that reaches reserve passes what it could not give to the other: draining 5 kWh
+    # from 2 kWh and 8 kWh inverters at 50:50 gives 1.6 kWh from the first (to its 0.4 kWh reserve) and 3.4 kWh from the second, as draining them in turn does
+    small = [_inverter(2, 10, rate_kw=3.0), _inverter(8, 10, rate_kw=3.0)]
+    _, shared = derive_fleet_power_curves(small, 10, drain=5.0, demand_sequence=[{"inverter_num": 0, "sequence": 0, "weight": 50}, {"inverter_num": 1, "sequence": 0, "weight": 50}])
+    _, in_turn = derive_fleet_power_curves(small, 10, drain=5.0, demand_sequence=[{"inverter_num": 0, "sequence": 0, "weight": 100}, {"inverter_num": 1, "sequence": 1, "weight": 100}])
+    if describe_fleet_fractions(shared) != describe_fleet_fractions(in_turn):
+        print("ERROR: A share the first inverter could not give should pass to the second, got {} against {} in turn".format(describe_fleet_fractions(shared), describe_fleet_fractions(in_turn)))
+        failed = True
+    moves = _share_by_weight(3.0, [0.6, 3.6], [50.0, 50.0])
+    if [round(move, 6) for move in moves] != [0.6, 2.4] or [round(move, 6) for move in _share_by_weight(1.0, [0.6, 3.6], [50.0, 50.0])] != [0.5, 0.5] or _share_by_weight(5.0, [0.6, 0.0], [50.0, 50.0]) != [0.6, 0.0]:
+        print("ERROR: The drain should be shared by weight, passing on what an inverter cannot give and stopping when there is no room")
+        failed = True
     _, without = derive_fleet_power_curves(inverters, 24, drain=6.0)
     _, none_listed = derive_fleet_power_curves(inverters, 24, drain=6.0, demand_sequence=[])
     if without != none_listed or describe_fleet_fractions(without) != "0-4% 0.0":
@@ -324,6 +373,13 @@ def test_fleet_demand_sequence(my_predbat):
     if fleet_curves_cached(cache, inverters, 18, charge_soon=False) is first:
         print("ERROR: A change in an inverter's SoC should not give cached curves")
         failed = True
+    # The cache starts again once it is large, so that it cannot grow without limit as the SoC changes
+    big_cache = {}
+    for total in range(300):
+        fleet_curves_cached(big_cache, inverters, total, charge_soon=False)
+    if not 0 < len(big_cache) <= 257:
+        print("ERROR: The cache of curves should be emptied once it holds more than 256, it holds {}".format(len(big_cache)))
+        failed = True
     if first != derive_fleet_power_curves(inverters[:0] + [_inverter(5, 10, rate_kw=3.0), _inverter(5, 10, rate_kw=3.0), _inverter(8, 10, rate_kw=3.0)], 18, charge_soon=False):
         print("ERROR: Cached curves should be those that derive_fleet_power_curves gives")
         failed = True
@@ -337,4 +393,67 @@ def test_fleet_demand_sequence(my_predbat):
     if stats != [1, 2]:
         print("ERROR: Expected 1 reused and 2 built curves, got {}".format(stats))
         failed = True
+    return failed
+
+
+def test_fleet_power_curves_kernel(my_predbat):
+    """
+    Test a whole prediction run with the option on: the staged curves change the result (the inverter that is full cannot take a charge and the one that is run down
+    cannot supply an export alone), and the Python engine and the C++ kernel agree on it
+    """
+    available, required_failure = kernel_available()
+    state = snapshot_scenario_state(my_predbat)
+    saved = (my_predbat.inverters, getattr(my_predbat, "fleet_power_curves_enable", False), getattr(my_predbat, "fleet_demand_sequence", []), my_predbat.prediction_kernel_enable)
+    limit_names = ("inverter_limit", "export_limit", "battery_rate_max_charge_dc", "charge_rate_now", "discharge_rate_now", "soc_max", "soc_kw", "reserve", "battery_rate_max_charge", "battery_rate_max_discharge", "battery_rate_max_export")
+    saved_windows = (getattr(my_predbat, "charge_window_best", None), getattr(my_predbat, "export_window_best", None))
+    saved_limits = {name: getattr(my_predbat, name) for name in limit_names if hasattr(my_predbat, name)}
+    failed = required_failure
+    try:
+        reset_inverter(my_predbat)
+        reset_rates(my_predbat, 10.0, 5.0)
+        my_predbat.io_confirmed_credit = {}
+        rate = 2.6 / 60.0
+        my_predbat.soc_max = 20.0
+        my_predbat.soc_kw = 10.4
+        my_predbat.reserve = 0.8
+        my_predbat.battery_rate_max_charge = 2 * rate
+        my_predbat.battery_rate_max_discharge = 2 * rate
+        my_predbat.battery_rate_max_export = 2 * rate
+        for name in ("inverter_limit", "export_limit", "battery_rate_max_charge_dc", "charge_rate_now", "discharge_rate_now"):
+            setattr(my_predbat, name, 2 * rate)
+        my_predbat.inverters = [
+            SimpleNamespace(soc_kw=10.0, soc_max=10.0, reserve=0.4, battery_rate_max_charge=rate, battery_rate_max_discharge=rate),
+            SimpleNamespace(soc_kw=0.4, soc_max=10.0, reserve=0.4, battery_rate_max_charge=rate, battery_rate_max_discharge=rate),
+        ]
+        my_predbat.fleet_demand_sequence = [{"inverter_num": 1, "sequence": 0, "weight": 100.0}, {"inverter_num": 0, "sequence": 1, "weight": 100.0}]
+        now = my_predbat.minutes_now
+        # A long charge window in which only the inverter that is run down can take the charge, so the fleet is level for the export after it
+        charge_window = [{"start": now + 60, "end": now + 300, "average": 10.0}]
+        export_window = [{"start": now + 330, "end": now + 450, "average": 20.0}]
+        my_predbat.charge_window_best = [dict(window) for window in charge_window]
+        my_predbat.export_window_best = [dict(window) for window in export_window]
+        pv_step, pv10_step, load_step, load10_step = make_step_data(my_predbat, pv_kw=0.0, load_kw=0.3)
+        end_record = my_predbat.forecast_minutes
+
+        results = {}
+        for enable in (False, True):
+            my_predbat.fleet_power_curves_enable = enable
+            my_predbat.prediction_kernel_enable = False
+            prediction = Prediction(my_predbat, pv_step, pv10_step, load_step, load10_step)
+            results[enable] = prediction.run_prediction([100.0], [dict(window) for window in charge_window], [dict(window) for window in export_window], [0.0], PV_SCENARIO_NOMINAL, end_record, save=None, cache=False, export_floor=False)
+        if results[False][:10] == results[True][:10]:
+            print("ERROR: The fleet curves should change a prediction with an inverter run down and a charge window then an export, got {}".format(results[True][:10]))
+            failed = True
+
+        if available:
+            my_predbat.fleet_power_curves_enable = True
+            failed |= dual_run("fleet_curves_staged", my_predbat, pv_step, pv10_step, load_step, load10_step, [100.0], [dict(window) for window in charge_window], [dict(window) for window in export_window], [0.0], PV_SCENARIO_NOMINAL, end_record)
+            my_predbat.fleet_power_curves_enable = True
+            failed |= dual_run("fleet_curves_staged_pv10", my_predbat, pv_step, pv10_step, load_step, load10_step, [100.0], [dict(window) for window in charge_window], [dict(window) for window in export_window], [0.0], 1, end_record)
+    finally:
+        restore_scenario_state(my_predbat, state)
+        my_predbat.charge_window_best, my_predbat.export_window_best = saved_windows
+        for name, value in saved_limits.items():
+            setattr(my_predbat, name, value)
+        my_predbat.inverters, my_predbat.fleet_power_curves_enable, my_predbat.fleet_demand_sequence, my_predbat.prediction_kernel_enable = saved
     return failed

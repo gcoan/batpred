@@ -35,7 +35,7 @@ from tests.test_dashboard_device_class import test_dashboard_device_class, test_
 from tests.test_inverter_config_sensor import test_inverter_config_sensor
 from tests.test_solar_surplus import run_solar_surplus_tests
 from tests.test_kernel_parity import run_kernel_parity_tests, run_model_kernel_tests
-from tests.test_fleet_power_curves import test_fleet_demand_sequence, test_fleet_power_curves, test_fleet_power_curves_log, test_fleet_power_curves_prediction
+from tests.test_fleet_power_curves import test_fleet_demand_sequence, test_fleet_power_curves, test_fleet_power_curves_log, test_fleet_power_curves_prediction, test_fleet_power_curves_kernel
 from tests.test_prediction_batch import run_prediction_batch_tests
 from tests.test_kernel_static_cache import run_kernel_static_cache_tests
 from tests.test_prediction_release_caches import run_prediction_release_caches_tests
@@ -662,6 +662,7 @@ def main():
         ("fleet_power_curves_prediction", test_fleet_power_curves_prediction, "Derived multi-inverter curves reach the Prediction rate curves", False),
         ("fleet_power_curves_log", test_fleet_power_curves_log, "Fleet power curve logging", False),
         ("fleet_demand_sequence", test_fleet_demand_sequence, "Fleet demand sequence setting and drift-aware curves", False),
+        ("fleet_power_curves_kernel", test_fleet_power_curves_kernel, "Fleet curves change a whole prediction run and the kernel agrees with the Python engine", False),
         ("prediction_batch", run_prediction_batch_tests, "Batched prediction fan-out tests", False),
         ("inverter", run_inverter_tests, "Inverter tests", False),
         ("inverter_rate_no_entity", run_inverter_rate_no_entity_tests, "Rate read-back for an inverter with no rate entity, sent as {power} (#3311)", False),
