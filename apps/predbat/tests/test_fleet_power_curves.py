@@ -315,4 +315,3 @@ def test_fleet_demand_sequence(my_predbat):
         print("ERROR: Cached curves should be those that derive_fleet_power_curves gives")
         failed = True
     return failed
-

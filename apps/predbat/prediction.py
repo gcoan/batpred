@@ -214,12 +214,17 @@ class Prediction(PredictionBatch):
                         return 0.0
                     return sum(max(load_minutes_step.get(m, 0) - pv_forecast_minute_step.get(m, 0), 0) for m in range(offset, offset + wait, 5))
 
-                self.fleet_charge_fractions, self.fleet_discharge_fractions = fleet_curves_cached(self.fleet_curve_cache(base), inverters, self.soc_kw, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now), drain=fleet_drain(0), demand_sequence=demand_sequence)
+                self.fleet_charge_fractions, self.fleet_discharge_fractions = fleet_curves_cached(
+                    self.fleet_curve_cache(base), inverters, self.soc_kw, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now), drain=fleet_drain(0), demand_sequence=demand_sequence
+                )
                 if self.fleet_discharge_fractions is not None:
                     # Today's imbalance holds until the first charge window long enough to level the fleet; after each window the
                     # inverters are where all the charge so far leaves them (the most the windows allow, as the curves are made before the plans)
                     self.fleet_stage_ends = [end for end, _ in stages]
-                    staged = [fleet_curves_cached(self.fleet_curve_cache(base), inverters, self.soc_kw, charge_minutes=minutes, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now + end), drain=fleet_drain(end), demand_sequence=demand_sequence) for end, minutes in stages]
+                    staged = [
+                        fleet_curves_cached(self.fleet_curve_cache(base), inverters, self.soc_kw, charge_minutes=minutes, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now + end), drain=fleet_drain(end), demand_sequence=demand_sequence)
+                        for end, minutes in stages
+                    ]
                     self.fleet_charge_stages = [curve[0] for curve in staged]
                     self.fleet_discharge_stages = [curve[1] for curve in staged]
             self.battery_temperature = base.battery_temperature
