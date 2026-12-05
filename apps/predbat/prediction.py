@@ -17,6 +17,7 @@ of the forecast period. Used by the optimiser to evaluate different charge/disch
 plans and select the one with the lowest cost metric.
 """
 
+import time
 from datetime import timedelta
 from const import KEEP_TARGET_MIN_RATE, PREDICT_STEP, PV_SCENARIO_NOMINAL, PV_SCENARIO_PV10, PV_SCENARIO_PV90, RUN_EVERY, TIME_FORMAT, EXPORT_LIMIT_FREEZE, EXPORT_LIMIT_IDLE, EXPORT_MODE_TARGET, EXPORT_MODE_FREEZE, EXPORT_MODE_IDLE
 
@@ -199,7 +200,11 @@ class Prediction(PredictionBatch):
             # Several inverters: what the fleet can deliver at each aggregate SoC from where its inverters are now (#830)
             self.fleet_charge_fractions, self.fleet_discharge_fractions = (None, None)
             self.fleet_soon_minutes = 0
+            self.fleet_stage_info = []
+            self.fleet_cache_stats = [0, 0]
+            self.fleet_build_seconds = 0.0
             if getattr(base, "fleet_power_curves_enable", False):
+                fleet_start = time.perf_counter()
                 inverters = getattr(base, "inverters", [])
                 stages = fleet_charge_windows_ahead(getattr(base, "charge_window_best", None), base.minutes_now)
                 charge_windows = getattr(base, "charge_window_best", None)
@@ -216,19 +221,24 @@ class Prediction(PredictionBatch):
                         return 0.0
                     return sum(max(load_minutes_step.get(m, 0) - pv_forecast_minute_step.get(m, 0), 0) for m in range(offset, offset + wait, 5))
 
-                self.fleet_charge_fractions, self.fleet_discharge_fractions = fleet_curves_cached(
-                    self.fleet_curve_cache(base), inverters, self.soc_kw, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now), drain=fleet_drain(0), demand_sequence=demand_sequence
-                )
+                soon_now = self.fleet_charge_soon(charge_windows, base.minutes_now)
+                drain_now = fleet_drain(0)
+                self.fleet_charge_fractions, self.fleet_discharge_fractions = fleet_curves_cached(self.fleet_curve_cache(base), inverters, self.soc_kw, stats=self.fleet_cache_stats, charge_soon=soon_now, drain=drain_now, demand_sequence=demand_sequence)
+                self.fleet_stage_info.append((0, 0, soon_now, drain_now, self.fleet_charge_fractions, self.fleet_discharge_fractions))
                 if self.fleet_discharge_fractions is not None:
                     # Today's imbalance holds until the first charge window long enough to level the fleet; after each window the
                     # inverters are where all the charge so far leaves them (the most the windows allow, as the curves are made before the plans)
                     self.fleet_stage_ends = [end for end, _ in stages]
-                    staged = [
-                        fleet_curves_cached(self.fleet_curve_cache(base), inverters, self.soc_kw, charge_minutes=minutes, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now + end), drain=fleet_drain(end), demand_sequence=demand_sequence)
-                        for end, minutes in stages
-                    ]
+                    staged = []
+                    for end, minutes in stages:
+                        soon = self.fleet_charge_soon(charge_windows, base.minutes_now + end)
+                        drain = fleet_drain(end)
+                        curve = fleet_curves_cached(self.fleet_curve_cache(base), inverters, self.soc_kw, stats=self.fleet_cache_stats, charge_minutes=minutes, charge_soon=soon, drain=drain, demand_sequence=demand_sequence)
+                        staged.append(curve)
+                        self.fleet_stage_info.append((end, minutes, soon, drain, curve[0], curve[1]))
                     self.fleet_charge_stages = [curve[0] for curve in staged]
                     self.fleet_discharge_stages = [curve[1] for curve in staged]
+                self.fleet_build_seconds = time.perf_counter() - fleet_start
             self.battery_temperature = base.battery_temperature
             self.battery_temperature_prediction = base.battery_temperature_prediction
             self.battery_rate_max_scaling = base.battery_rate_max_scaling

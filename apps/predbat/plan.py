@@ -2414,7 +2414,8 @@ class Plan:
 
     def log_fleet_power_curves(self):
         """
-        Log that the fleet power curves are on (once), and what they limit in this plan run, as the limits follow the inverters' SoC
+        Log what the fleet power curves are doing in this plan run: the stretches they are made for, where each starts from, the
+        house drain allowed for, the limits each puts on the rates, and what building them cost. The limits follow the inverters' SoC.
         """
         if not self.fleet_power_curves_enable:
             return
@@ -2425,7 +2426,23 @@ class Plan:
         if not self.fleet_power_curves_logged:
             self.fleet_power_curves_logged = True
             self.log("Fleet power curves: enabled for {} inverters, the plan's rate curves are held under what the inverters can deliver".format(len(self.inverters)))
-        self.log("Fleet power curves: charge limit {}; discharge limit {}".format(describe_fleet_fractions(prediction.fleet_charge_fractions), describe_fleet_fractions(prediction.fleet_discharge_fractions)))
+        sequence = ", ".join("inverter {} sequence {} weight {:g}".format(entry["inverter_num"], entry["sequence"], entry["weight"]) for entry in self.fleet_demand_sequence) or "not set"
+        hits, builds = getattr(prediction, "fleet_cache_stats", [0, 0])
+        self.log(
+            "Fleet power curves: {} stretches, a charge window counts as soon if it opens within {} minutes, demand discharge sequence {}; {} curves built and {} reused in {:.1f} ms".format(
+                len(prediction.fleet_stage_info), prediction.fleet_soon_minutes, sequence, builds, hits, prediction.fleet_build_seconds * 1000.0
+            )
+        )
+        for end, minutes, soon, drain, charge, discharge in prediction.fleet_stage_info:
+            if end:
+                name = "after charge windows ending {} (up to {} minutes of charge so far)".format(self.time_abs_str(self.minutes_now + end), minutes)
+            else:
+                name = "from now"
+            self.log(
+                "Fleet power curves: {}: charging {}, house drain {:.1f} kWh before the next export; charge limit {}; discharge limit {}".format(
+                    name, "starts from the inverters as they are" if soon else "starts from the inverters run down to reserve", drain, describe_fleet_fractions(charge), describe_fleet_fractions(discharge)
+                )
+            )
 
     def calculate_plan(self, recompute=True, debug_mode=False, publish=True):
         """

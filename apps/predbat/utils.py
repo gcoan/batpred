@@ -3073,10 +3073,11 @@ def parse_demand_sequence(raw, count):
     return entries, warnings
 
 
-def fleet_curves_cached(cache, inverters, soc_total, **kwargs):
+def fleet_curves_cached(cache, inverters, soc_total, stats=None, **kwargs):
     """
     derive_fleet_power_curves(), remembering the answer. A plan builds the curves for every plan it tries, but they depend only on
     the inverters, the windows ahead and the settings, so there are a handful of different ones: cache is a dictionary kept by the caller.
+    stats, if given, is a list [hits, builds] that is added to, for the log.
     """
 
     def get(inverter, name):
@@ -3099,6 +3100,10 @@ def fleet_curves_cached(cache, inverters, soc_total, **kwargs):
         if len(cache) > 256:
             cache.clear()
         cache[key] = derive_fleet_power_curves(inverters, soc_total, **kwargs)
+        if stats is not None:
+            stats[1] += 1
+    elif stats is not None:
+        stats[0] += 1
     return cache[key]
 
 

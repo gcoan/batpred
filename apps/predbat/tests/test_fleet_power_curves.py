@@ -314,4 +314,14 @@ def test_fleet_demand_sequence(my_predbat):
     if first != derive_fleet_power_curves(inverters[:0] + [_inverter(5, 10, rate_kw=3.0), _inverter(5, 10, rate_kw=3.0), _inverter(8, 10, rate_kw=3.0)], 18, charge_soon=False):
         print("ERROR: Cached curves should be those that derive_fleet_power_curves gives")
         failed = True
+
+    # The hits and builds are counted for the log
+    stats = [0, 0]
+    counted = {}
+    fleet_curves_cached(counted, inverters, 18, stats=stats, charge_soon=False)
+    fleet_curves_cached(counted, inverters, 18, stats=stats, charge_soon=False)
+    fleet_curves_cached(counted, inverters, 18, stats=stats, charge_soon=True)
+    if stats != [1, 2]:
+        print("ERROR: Expected 1 reused and 2 built curves, got {}".format(stats))
+        failed = True
     return failed
