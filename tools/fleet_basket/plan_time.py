@@ -36,6 +36,8 @@ def main():
         p.load_user_config()
         tsd.load_debug_dump(p, debug_file)
         p.fleet_power_curves_enable = variant == "on"
+        for name, value in json.loads(os.environ.get("BASKET_SET", "{}")).items():
+            setattr(p, name, value)
         p.prediction_kernel_enable = engine == "kernel"
         p.plan_debug = False
         p.debug_enable = False

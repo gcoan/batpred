@@ -14,7 +14,8 @@ forced action starts.
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "predbat"))
+# Append so a tree already first on the path (the one under test) wins
+sys.path.append(str(Path(__file__).resolve().parents[2] / "apps" / "predbat"))
 
 from utils import _share_by_weight  # noqa: E402
 
