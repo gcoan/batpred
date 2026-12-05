@@ -887,6 +887,8 @@ Select control my battery for 'Events Only'.
 
 - You're enrolled in Axle Energy's VPP program and want Predbat to be aware of the scheduled events and plan for them.
 
+See [Axle VPP](energy-rates.md#axle-vpp) for which batteries Axle supports, how events are priced, and whether Predbat or Axle should control your inverter during an event.
+
 #### Important notes (axle)
 
 - Polls the Axle API every 10 minutes for updates
@@ -906,7 +908,8 @@ Select control my battery for 'Events Only'.
 | `api_key` | String | Yes | - | `axle_api_key` | Your Axle Energy API key from the VPP portal |
 | `pence_per_kwh` | Integer | No | 100 | `axle_pence_per_kwh` | Payment rate in pence per kWh for VPP events |
 | `automatic` | Bool | No | true | `axle_automatic` | When enabled use the default Axle event entity name (**binary_sensor.predbat_axle_event**) |
-| `control` | Bool | No | false | `axle_control` | When enabled puts Predbat into Read-Only mode during Axle events |
+| `control` | Bool | No | false | `axle_control` | When enabled puts Predbat into Read-Only mode during Axle events. Only needed if Axle controls your inverter itself; see [who controls your inverter during an Axle event](energy-rates.md#who-controls-your-inverter-during-an-axle-event) |
+| - | String | No | `binary_sensor.predbat_axle_event` | `axle_session` | Set in `apps.yaml` only. Lets you choose a different name for the Axle event binary sensor instead of using **axle_automatic** |
 
 #### How to get your API credentials (axle)
 
