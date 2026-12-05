@@ -14,6 +14,7 @@ import sys
 import glob
 import argparse
 import random
+import tempfile
 from datetime import timedelta
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -124,6 +125,8 @@ from tests.test_pv_calibration_day_scaling import run_pv_calibration_day_scaling
 from tests.test_export_commitment import run_export_commitment_tests
 from tests.test_export_threshold_per_step import run_export_threshold_per_step_tests
 from tests.test_export_gate_nominal import run_export_gate_nominal_tests
+from tests.test_min_export_length import run_min_export_length_tests
+from tests.test_band_hold_penalty import run_band_hold_penalty_tests
 from tests.test_optimise_export_copy import run_optimise_export_copy_tests
 from tests.test_energydataservice import run_energydataservice_tests
 from tests.test_iboost import run_iboost_smart_tests
@@ -159,6 +162,7 @@ from tests.test_env_config import run_env_config_tests
 from tests.test_ge_cloud import test_ge_cloud
 from tests.test_teslemetry import test_teslemetry
 from tests.test_teslemetry_sim import run_teslemetry_sim_tests
+from tests.test_teslemetry_soc_estimate import run_teslemetry_soc_estimate_tests
 from tests.test_compare import test_compare
 from tests.test_gateway import run_gateway_tests
 from tests.test_axle import test_axle
@@ -190,7 +194,9 @@ from tests.test_web_auth import run_web_auth_tests
 from tests.test_debug_history_client_js import test_debug_history_client_js
 from tests.test_plan_staleness_js import test_plan_staleness_js
 from tests.test_plan_totals_js import test_plan_totals_js
+from tests.test_plan_sticky_header import test_plan_sticky_header
 from tests.test_metrics_dashboard_soc_refresh import test_soc_chart_center_text_reads_live_data
+from tests.test_metrics_dashboard_cost_colours import test_metrics_dashboard_cost_colours
 from tests.test_web_functions import run_web_functions_tests, run_web_logo_image_tests, run_web_dark_mode_preference_tests, run_web_internals_css_tests
 from tests.test_web_power_flow import run_web_power_flow_tests
 from tests.test_web_discovery import run_web_discovery_tests
@@ -283,6 +289,7 @@ from tests.test_fetch_tariffs import test_fetch_tariffs
 from tests.test_fetch_url_cached import test_fetch_url_cached
 from tests.test_load_free_slot import test_load_free_slot
 from tests.test_car_charging_now import test_car_charging_now
+from tests.test_car_charging_plan_enable import test_car_charging_plan_enable
 from tests.test_octopus_charge_target import test_octopus_charge_target
 from tests.test_octopus_slots_change import test_octopus_slots_change
 from tests.test_dynamic_load import test_dynamic_load_car_slot_cancellation, test_dynamic_load_high_load_baseline, test_dynamic_load_high_live_confirm
@@ -372,6 +379,7 @@ from tests.test_rate_replicate_missing_slots import test_rate_replicate
 from tests.test_find_charge_window import test_find_charge_window
 from tests.test_fetch_pv_mid_cycle import test_fetch_pv_mid_cycle
 from tests.test_fetch_no_load_source import test_fetch_no_load_source
+from tests.test_fetch_ge_cloud_load_source import test_fetch_ge_cloud_load_source
 from tests.test_set_rate_thresholds import run_set_rate_thresholds_tests
 from tests.test_random_scenarios import (
     generate_scenarios,
@@ -414,8 +422,10 @@ from tests.test_component_base import test_component_base_all
 from tests.test_components import test_components_all
 from tests.test_openblas_env import test_openblas_env
 from tests.test_coordinator import test_coordinator_all
+from tests.test_bindings import test_bindings_all
 from tests.test_discovery_contract import run_discovery_contract_tests
 from tests.test_discovery_catalogue import test_discovery_catalogue_all
+from tests.test_discovery_automatic import test_discovery_automatic_all
 from tests.test_mock_base import test_mock_base_all
 from tests.test_solis import run_solis_tests
 from tests.test_load_ml import test_load_ml
@@ -485,13 +495,20 @@ from tests.test_annual_export_sweep import (
     test_annual_export_sweep_tariff_threading,
 )
 from tests.test_debug_history import test_debug_history
-from tests.select_tests import choose_tests
+from tests.select_tests import choose_tests, order_longest_first
+from tests.run_parallel import AUTO_JOBS, BLAS_THREAD_VARIABLES, load_timings, merge_timings, resolve_jobs, run_workers, usable_cpus, worker_commands, worker_environment, worker_timings_paths, write_timings
+from utils import available_cpu_count
 from tests.test_select_tests import test_select_tests
+from tests.test_run_parallel import test_run_parallel
 from tests.test_debug_history_capture import test_debug_history_capture, test_debug_history_capture_slot_alignment, test_debug_history_count_range
 
 # Mock the components and plugin system
 
 KEEP_SCALE = 0.5
+
+# How long each test takes, which --jobs uses to hand out the longest tests first. Refresh it with
+# ./run_all --quick --jobs 1 --timings-out ../apps/predbat/tests/test_timings.json when the tests' run times have moved on
+TIMINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "test_timings.json")
 
 
 def run_debug_cases(my_predbat):
@@ -606,6 +623,8 @@ def create_predbat():
     my_predbat.ha_interface.base = my_predbat
     my_predbat.ha_interface.history_enable = False
     my_predbat.auto_config()
+    # inverter_type no longer defaults to GE, so name it once for every test that never set one
+    my_predbat.args["inverter_type"] = ["GE"]
     my_predbat.load_user_config()
     my_predbat.fetch_config_options()
     my_predbat.forecast_minutes = 24 * 60
@@ -625,6 +644,7 @@ def main():
     TEST_REGISTRY = [
         ("secrets", run_secrets_tests, "Secrets loading tests", False),
         ("select_tests", test_select_tests, "--test and -k test selection accepts function names and a test_ prefix", False),
+        ("run_parallel", test_run_parallel, "--jobs shares the tests between workers in their own directories and prints a failed worker's log", False),
         ("env_config", run_env_config_tests, "Per-instance PREDBAT_APPS_FILE / PREDBAT_SECRETS_FILE config tests", False),
         ("export_encoding", run_export_encoding_tests, "Packed export limit encoding accessor tests", False),
         ("export_more_solar_warning", run_export_more_solar_warning_tests, "export_more_solar / set_export_freeze dependency warning tests", False),
@@ -757,6 +777,7 @@ def main():
         ("today_cost_car_clamp", test_today_cost_car_clamp, "Today's cost with the car outside the CT clamp", False),
         ("octopus_feed_withdrawn", test_octopus_feed_withdrawn, "Octopus feed discount for a withdrawn dispatch tests", False),
         ("car_charging_now", test_car_charging_now, "car_charging_now holds the battery and feeds the model but never adds a car slot", False),
+        ("car_charging_plan_enable", test_car_charging_plan_enable, "car_charging_plan_enable off plans no car slots, leaving only the hold car_charging_now gives", False),
         ("octopus_charge_target", test_octopus_charge_target, "A charger-linked Octopus Intelligent target adds to the SoC at plug-in (#3034)", False),
         ("units", run_test_units, "Unit tests", False),
         ("manual_api", run_test_manual_api, "Manual API tests", False),
@@ -785,7 +806,9 @@ def main():
         ("debug_history_client_js", test_debug_history_client_js, "Debug-history client-side JS structure tests (#4438 review item 22)", False),
         ("plan_staleness_js", test_plan_staleness_js, "Plan page stale-data warning JS: per-view data and refresh interval", False),
         ("plan_totals_js", test_plan_totals_js, "Plan card summary row total cost 2dp formatting JS (#5785)", False),
+        ("plan_sticky_header", test_plan_sticky_header, "Plan table header row stays visible below the menu bar while scrolling (#6444)", False),
         ("metrics_dashboard_soc_refresh", test_soc_chart_center_text_reads_live_data, "Metrics dashboard SoC chart live-refresh tests", False),
+        ("metrics_dashboard_cost_colours", test_metrics_dashboard_cost_colours, "Metrics dashboard cost cards coloured by sign", False),
         ("web_functions", run_web_functions_tests, "Web function unit tests", False),
         ("web_power_flow", run_web_power_flow_tests, "Power flow diagram car charging tests", False),
         ("web_discovery", run_web_discovery_tests, "Discovery catalogue web page tests", False),
@@ -835,6 +858,7 @@ def main():
         ("find_charge_window", test_find_charge_window, "Find charge window gap handling tests", False),
         ("fetch_pv_mid_cycle", test_fetch_pv_mid_cycle, "PV forecasts not empty part way through fetch_sensor_data (#4317)", False),
         ("fetch_no_load_source", test_fetch_no_load_source, "No load source raises LoadSourceMissing with the right status (#5092)", False),
+        ("fetch_ge_cloud_load_source", test_fetch_ge_cloud_load_source, "Behind a GivEnergy EMS ge_cloud_data falls back to load_today", False),
         ("set_rate_thresholds", run_set_rate_thresholds_tests, "Rate threshold saving-session exclusion tests (GH#5050)", False),
         ("find_charge_rate", test_find_charge_rate, "Find charge rate tests", False),
         ("find_charge_rate_pv", test_find_charge_rate_pv_overlap, "Find charge rate with PV overlap", False),
@@ -941,6 +965,7 @@ def main():
         ("ge_cloud", test_ge_cloud, "GE Cloud comprehensive tests (API, devices, EVC, inverter ops, events, publishing, config, downloads, cache)", False),
         ("teslemetry", test_teslemetry, "Teslemetry Tesla Powerwall component tests (data path, control, tariff)", False),
         ("teslemetry_sim", run_teslemetry_sim_tests, "Teslemetry simulated Powerwall: execute to device over a freeze charge (GH#6046)", False),
+        ("teslemetry_soc_estimate", run_teslemetry_soc_estimate_tests, "Teslemetry SoC estimated between Tesla's ~5 minute percentage_charged updates", False),
         ("integer_config", test_integer_config_entities, "Integer config entities tests", False),
         ("validate_config", test_validate_config, "APPS_SCHEMA validator tests (string types, sensor boolean states)", False),
         ("get_arg_missing_index", test_get_arg_missing_index_uses_default_quietly, "get_arg missing (out-of-range index) vs malformed numeric coercion tests", False),
@@ -1017,8 +1042,10 @@ def main():
         ("components", test_components_all, "Components registry tests (all)", False),
         ("openblas_env", test_openblas_env, "OPENBLAS_THREAD_TIMEOUT set before NumPy loads", False),
         ("coordinator", test_coordinator_all, "Discovery catalogue coordinator tests", False),
+        ("bindings", test_bindings_all, "Discovery bindings: manual slots, allocation and replay", False),
         ("discovery_contract", run_discovery_contract_tests, "Discovery reporter contract checks", False),
         ("discovery_catalogue", test_discovery_catalogue_all, "End-to-end discovery catalogue assembly and the observe-only invariant", False),
+        ("discovery_automatic", test_discovery_automatic_all, "Discovery automatic inverter configuration: triggers and GE Cloud acceptance", False),
         # Shared MockBase tests
         ("mock_base", test_mock_base_all, "Shared CLI-harness MockBase tests", False),
         # Solis Cloud API unit tests
@@ -1077,6 +1104,8 @@ def main():
         ("export_commitment", run_export_commitment_tests, "Forced-export commitment / anti-flapping tests", False),
         ("export_threshold_per_step", run_export_threshold_per_step_tests, "metric_min_improvement_export charged per 5 minutes of export", False),
         ("export_gate_nominal", run_export_gate_nominal_tests, "An export must earn its keep on the nominal metric", False),
+        ("min_export_length", run_min_export_length_tests, "Minimum export window length per inverter type (#6434)", False),
+        ("band_hold_penalty", run_band_hold_penalty_tests, "Powerwall 81-96% hold costs its grid top-up losses in metric_keep (#6423)", False),
         ("optimise_solar", run_optimise_solar_tests, "Optimise export more solar tests", False),
         ("optimise_windows_kernel", run_optimise_all_windows_kernel_tests, "Optimise all windows tests with the C++ kernel", False),
         ("optimise_swap_charge", run_optimise_swap_charge_tests, "Optimise pairwise charge-window swap tests", False),
@@ -1159,6 +1188,15 @@ def main():
     # name three tests that are not marked slow at all, while the four that are went unmentioned.
     slow_test_names = ", ".join(name for name, _func, _desc, slow in TEST_REGISTRY if slow) or "none currently marked slow"
     parser.add_argument("--quick", "-q", action="store_true", help=f"Skip slow tests ({slow_test_names})")
+    parser.add_argument(
+        "--jobs",
+        "-j",
+        default="1",
+        metavar="N",
+        help=f"Run the selected tests in N worker processes at once, each taking the next test as it finishes one; a failed worker's log is printed at the end. 'auto' (what ./run_all passes) runs up to {AUTO_JOBS} for the whole suite, and one when tests are picked with --test or -k, or with --shuffle",
+    )
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)  # One of --jobs's workers: runs the tests named on stdin
+    parser.add_argument("--timings-out", action="store", metavar="PATH", help="Write each test's run time to PATH as JSON, as tests/test_timings.json holds for --jobs to hand out the longest first")
     parser.add_argument("--shuffle", action="store_true", help="Run the selected tests in a random order, to look for shared-fixture state leaks between tests (see #5079)")
     parser.add_argument("--shuffle-seed", type=int, default=None, metavar="N", help="Seed for --shuffle (default: a random seed, printed at the start of the run)")
     parser.add_argument("--plot", action="store_true", help="Display failure plots on screen (blocks until closed); the PNG is written either way")
@@ -1203,6 +1241,59 @@ def main():
         print("**** Generating {} random scenario(s) starting from seed {} ****".format(args.random_count, args.random_seed))
         scenarios = generate_scenarios(args.random_count, args.random_seed)
         save_scenarios(scenarios, args.random_output)
+        sys.exit(0)
+
+    serial_reason = next(
+        (
+            reason
+            for reason, applies in (("--test", args.test), ("-k", args.keyword), ("--shuffle", args.shuffle), ("--worker", args.worker), ("--debug_file", args.debug_file), ("--random", args.random_run or args.random_profile or args.random_compare))
+            if applies
+        ),
+        None,
+    )
+    jobs = resolve_jobs(args.jobs, usable_cpus(available_cpu_count()), serial_reason)
+    if jobs is None:
+        print("ERROR: --jobs takes a number of workers or 'auto', not '{}'".format(args.jobs))
+        sys.exit(1)
+    args.jobs = jobs
+
+    if args.jobs > 1:
+        # Each line out as it is printed: the workers' progress is the only sign a long run is alive, and stdout is a
+        # pipe on CI (and a file when redirected), which Python would otherwise buffer until the run ends
+        sys.stdout.reconfigure(line_buffering=True)
+        if args.worker or args.debug_file or args.random_run or args.random_profile or args.random_compare:
+            print("ERROR: --jobs runs the test registry; it can't be combined with --debug_file or the --random options")
+            sys.exit(1)
+        tests_to_run, error = choose_tests(TEST_REGISTRY, keyword=args.keyword, test_names=args.test)
+        if error:
+            print(error)
+            sys.exit(1)
+        skipped_count = sum(1 for entry in tests_to_run if args.quick and entry[3])
+        tests_to_run = [entry for entry in tests_to_run if not (args.quick and entry[3])]
+        timings = load_timings(TIMINGS_FILE)
+        if args.shuffle:
+            shuffle_seed = args.shuffle_seed if args.shuffle_seed is not None else random.randrange(2**32)
+            random.Random(shuffle_seed).shuffle(tests_to_run)
+            print(f"**** Shuffled test order with seed {shuffle_seed} ****")
+        else:
+            tests_to_run = order_longest_first(tests_to_run, timings)
+        log_dir = tempfile.mkdtemp(prefix="predbat_workers_")
+        commands = worker_commands(os.path.abspath(__file__), args.jobs, log_dir, ["--plot"] if args.plot else [])
+        env = worker_environment(os.environ, args.jobs, usable_cpus(available_cpu_count()))
+        print("**** Running {} test(s) in {} workers with {} BLAS thread(s) each, logs in {} ****".format(len(tests_to_run), args.jobs, env[BLAS_THREAD_VARIABLES[0]], log_dir))
+        start = time.time()
+        results, never_run = run_workers(commands, [entry[0] for entry in tests_to_run], log_dir, run_dir=os.getcwd(), env=env, timings=timings)
+        if args.timings_out:
+            merge_timings(worker_timings_paths(commands), args.timings_out)
+        for index, returncode, elapsed, _, worker_ran in results:
+            print("**** Worker {}/{} {} after {:.0f}s, {} test(s) ****".format(index, args.jobs, "passed" if returncode == 0 else "FAILED", elapsed, len(worker_ran)))
+        if never_run:
+            print("**** ERROR: {} test(s) never ran, as every worker had stopped: {} ****".format(len(never_run), " ".join(never_run)))
+        if never_run or any(returncode != 0 for _, returncode, _, _, _ in results):
+            print("**** ERROR: Some tests failed ({:.0f}s) ****".format(time.time() - start))
+            sys.exit(1)
+        skipped = "{} slow tests skipped, ".format(skipped_count) if skipped_count else ""
+        print("**** All tests passed in {} workers ({}{:.0f}s) ****".format(args.jobs, skipped, time.time() - start))
         sys.exit(0)
 
     print("**** Starting Predbat tests ****")
@@ -1279,17 +1370,24 @@ def main():
         print(error)
         sys.exit(1)
 
-    if args.shuffle:
+    if args.worker:
+        # One of --jobs's workers: the tests come one at a time on stdin, each sent once the last has finished
+        registry_by_name = {entry[0]: entry for entry in TEST_REGISTRY}
+        tests_to_run = (registry_by_name[line.strip()] for line in sys.stdin if line.strip())
+
+    if args.shuffle and not args.worker:
         shuffle_seed = args.shuffle_seed if args.shuffle_seed is not None else random.randrange(2**32)
         random.Random(shuffle_seed).shuffle(tests_to_run)
         print(f"**** Shuffled test order with seed {shuffle_seed} ****")
 
-    print(f"**** Running {len(tests_to_run)} test(s) ****")
+    if not args.worker:
+        print(f"**** Running {len(tests_to_run)} test(s) ****")
     # Any test that reaches past the loopback interface fails, naming the host - see tests/network_guard.py
     network_guard.install()
     # Single loop to run all collected tests
     total_time = 0
     skipped_count = 0
+    timings = {}
     for name, func, desc, slow in tests_to_run:
         if args.quick and slow:
             print(f"**** Skipping: {name} (slow) ****")
@@ -1316,6 +1414,7 @@ def main():
             print(f"**** ERROR: Test {name} tried to reach the network: {attempt} - stub the call instead ****")
             test_failed = True
         total_time += elapsed
+        timings[name] = elapsed
         end_stamp = time.strftime("%H:%M:%S")
 
         if test_failed:
@@ -1324,12 +1423,19 @@ def main():
             else:
                 print(f"**** {name}: FAILED in {elapsed:.2f}s (end {end_stamp}) ****")
             failed = True
-            break
         else:
             if args.keyword or args.test:
                 print(f"**** Test {name} PASSED in {elapsed:.2f}s (end {end_stamp}) ****")
             else:
                 print(f"**** {name}: PASSED in {elapsed:.2f}s (end {end_stamp}) ****")
+        if args.worker:
+            # Asks --jobs for the next test. A failure also ends the loop below, as it ends a serial run
+            print(f"**** Worker finished: {name} {'failed' if test_failed else 'passed'} ****", flush=True)
+        if failed:
+            break
+
+    if args.timings_out:
+        write_timings(timings, args.timings_out)
 
     # Report results
     if failed:
