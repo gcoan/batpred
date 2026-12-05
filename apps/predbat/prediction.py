@@ -17,12 +17,15 @@ of the forecast period. Used by the optimiser to evaluate different charge/disch
 plans and select the one with the lowest cost metric.
 """
 
+import time
 from datetime import timedelta
 from const import KEEP_TARGET_MIN_RATE, PREDICT_STEP, PV_SCENARIO_NOMINAL, PV_SCENARIO_PV10, PV_SCENARIO_PV90, RUN_EVERY, TIME_FORMAT, EXPORT_LIMIT_FREEZE, EXPORT_LIMIT_IDLE, EXPORT_MODE_TARGET, EXPORT_MODE_FREEZE, EXPORT_MODE_IDLE
 
 from utils import (
-    derive_fleet_power_curves,
+    fleet_curves_cached,
     fleet_charge_windows_ahead,
+    fleet_charge_opens_in,
+    FLEET_CHARGE_SOON_INTERVALS,
     fleet_limited_rate_curve,
     remove_intersecting_windows,
     rate_curve_function,
@@ -196,17 +199,46 @@ class Prediction(PredictionBatch):
             self.battery_charge_rate_grid, self.battery_discharge_rate_grid = base.rate_grids()
             # Several inverters: what the fleet can deliver at each aggregate SoC from where its inverters are now (#830)
             self.fleet_charge_fractions, self.fleet_discharge_fractions = (None, None)
+            self.fleet_soon_minutes = 0
+            self.fleet_stage_info = []
+            self.fleet_cache_stats = [0, 0]
+            self.fleet_build_seconds = 0.0
             if getattr(base, "fleet_power_curves_enable", False):
+                fleet_start = time.perf_counter()
                 inverters = getattr(base, "inverters", [])
-                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(inverters, self.soc_kw)
+                stages = fleet_charge_windows_ahead(getattr(base, "charge_window_best", None), base.minutes_now)
+                charge_windows = getattr(base, "charge_window_best", None)
+                self.fleet_soon_minutes = getattr(base, "fleet_soon_intervals", FLEET_CHARGE_SOON_INTERVALS) * base.plan_interval_minutes
+                demand_sequence = list(getattr(base, "fleet_demand_sequence", None) or [])
+                export_windows = getattr(base, "export_window_best", None)
+
+                def fleet_drain(offset):
+                    """
+                    kWh the house takes from the fleet between this offset and the next export window opening, if that is a while off
+                    """
+                    wait = fleet_charge_opens_in(export_windows, base.minutes_now + offset)
+                    if not demand_sequence or wait is None or wait <= self.fleet_soon_minutes:
+                        return 0.0
+                    return sum(max(load_minutes_step.get(m, 0) - pv_forecast_minute_step.get(m, 0), 0) for m in range(offset, offset + wait, 5))
+
+                soon_now = self.fleet_charge_soon(charge_windows, base.minutes_now)
+                drain_now = fleet_drain(0)
+                self.fleet_charge_fractions, self.fleet_discharge_fractions = fleet_curves_cached(self.fleet_curve_cache(base), inverters, self.soc_kw, stats=self.fleet_cache_stats, charge_soon=soon_now, drain=drain_now, demand_sequence=demand_sequence)
+                self.fleet_stage_info.append((0, 0, soon_now, drain_now, self.fleet_charge_fractions, self.fleet_discharge_fractions))
                 if self.fleet_discharge_fractions is not None:
                     # Today's imbalance holds until the first charge window long enough to level the fleet; after each window the
                     # inverters are where all the charge so far leaves them (the most the windows allow, as the curves are made before the plans)
-                    stages = fleet_charge_windows_ahead(getattr(base, "charge_window_best", None), base.minutes_now)
                     self.fleet_stage_ends = [end for end, _ in stages]
-                    staged = [derive_fleet_power_curves(inverters, self.soc_kw, charge_minutes=minutes) for _, minutes in stages]
+                    staged = []
+                    for end, minutes in stages:
+                        soon = self.fleet_charge_soon(charge_windows, base.minutes_now + end)
+                        drain = fleet_drain(end)
+                        curve = fleet_curves_cached(self.fleet_curve_cache(base), inverters, self.soc_kw, stats=self.fleet_cache_stats, charge_minutes=minutes, charge_soon=soon, drain=drain, demand_sequence=demand_sequence)
+                        staged.append(curve)
+                        self.fleet_stage_info.append((end, minutes, soon, drain, curve[0], curve[1]))
                     self.fleet_charge_stages = [curve[0] for curve in staged]
                     self.fleet_discharge_stages = [curve[1] for curve in staged]
+                self.fleet_build_seconds = time.perf_counter() - fleet_start
             self.battery_temperature = base.battery_temperature
             self.battery_temperature_prediction = base.battery_temperature_prediction
             self.battery_rate_max_scaling = base.battery_rate_max_scaling
@@ -570,6 +602,22 @@ class Prediction(PredictionBatch):
             end_socs = export_end_soc_from_series(predict_soc, export_window, self.minutes_now, export_limits)
             self.prediction_cache_export_end[key] = end_socs
         return end_socs
+
+    def fleet_curve_cache(self, base):
+        """
+        The dictionary of derived fleet curves kept on the base object, so each plan's many Prediction objects share them
+        """
+        if not hasattr(base, "fleet_curves_memory"):
+            base.fleet_curves_memory = {}
+        return base.fleet_curves_memory
+
+    def fleet_charge_soon(self, charge_windows, minute):
+        """
+        True if a charge window is open at this minute or opens soon (or there is none to wait for), so the fleet will still be
+        near the state it has at this minute when it charges. If not, it will have run down by then.
+        """
+        wait = fleet_charge_opens_in(charge_windows, minute)
+        return wait is None or wait <= self.fleet_soon_minutes
 
     def fleet_stage(self, minute):
         """

@@ -3019,7 +3019,110 @@ def fleet_charge_windows_ahead(charge_windows, minutes_now, min_length=60):
     return stages
 
 
-def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, charge_minutes=None):
+FLEET_CHARGE_SOON_INTERVALS = 3  # In plan intervals: a window opening sooner than this counts as starting from the state the fleet is in now
+
+
+def fleet_charge_opens_in(charge_windows, minute):
+    """
+    Minutes from this minute until the next charge window of any length is open, 0 if one is open now, None if there is none.
+    A long wait means the fleet will have drifted from its state at this minute before it charges, so a charge curve built
+    from that state would be wrong.
+    """
+    waits = [max(window["start"] - minute, 0) for window in charge_windows or [] if window["end"] > minute]
+    return min(waits) if waits else None
+
+
+def _whole_number(value):
+    """
+    A whole number from an apps.yaml value: an integer, a float or a string that is a whole number. Booleans, fractions, NaN and infinity are
+    refused (ValueError), as they are almost certainly a mistake for an inverter or sequence number.
+    """
+    if isinstance(value, bool):
+        raise ValueError("a boolean is not a whole number")
+    number = float(value)
+    if not math.isfinite(number) or number != int(number):
+        raise ValueError("not a whole number")
+    return int(number)
+
+
+def parse_demand_sequence(raw, count):
+    """
+    Validate the demand_discharge_sequence setting: the order in which the inverters supply the house when nothing is being
+    exported, as a list of {inverter_num, sequence, weight}. Inverters with the lowest sequence number supply the load first, in
+    proportion to their weights, and the next sequence number takes over once those are at reserve.
+
+    Args:
+        raw: the setting as read from apps.yaml (anything; None or empty means not set)
+        count: the number of inverters
+
+    Returns:
+        (entries, warnings): the usable entries as dictionaries with integer inverter_num and sequence and a positive float
+        weight (default 100), and a message for each entry that was skipped
+    """
+    entries = []
+    warnings = []
+    if not raw:
+        return entries, warnings
+    if not isinstance(raw, list):
+        return entries, ["demand_discharge_sequence should be a list of entries with inverter_num, sequence and weight"]
+    seen = set()
+    for item in raw:
+        try:
+            inverter_num = _whole_number(item["inverter_num"])
+            sequence = _whole_number(item["sequence"])
+            weight = float(item.get("weight", 100))
+            if not math.isfinite(weight):
+                raise ValueError("weight is not a finite number")
+        except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
+            warnings.append("demand_discharge_sequence entry {} needs a whole inverter_num and sequence, and a numeric weight".format(item))
+            continue
+        if inverter_num < 0 or inverter_num >= count:
+            warnings.append("demand_discharge_sequence entry {} is for inverter {} but there are {} inverters (numbered from 0)".format(item, inverter_num, count))
+        elif sequence < 0 or weight <= 0:
+            warnings.append("demand_discharge_sequence entry {} needs a sequence of 0 or more and a weight above 0".format(item))
+        elif inverter_num in seen:
+            warnings.append("demand_discharge_sequence lists inverter {} more than once, using the first entry".format(inverter_num))
+        else:
+            seen.add(inverter_num)
+            entries.append({"inverter_num": inverter_num, "sequence": sequence, "weight": weight})
+    return entries, warnings
+
+
+def fleet_curves_cached(cache, inverters, soc_total, stats=None, **kwargs):
+    """
+    derive_fleet_power_curves(), remembering the answer. A plan builds the curves for every plan it tries, but they depend only on
+    the inverters, the windows ahead and the settings, so there are a handful of different ones: cache is a dictionary kept by the caller.
+    stats, if given, is a list [hits, builds] that is added to, for the log.
+    """
+
+    def get(inverter, name):
+        """The named field of an inverter given as an object or a dictionary"""
+        return inverter[name] if isinstance(inverter, dict) else getattr(inverter, name)
+
+    names = ("soc_kw", "soc_max", "reserve", "battery_rate_max_charge", "battery_rate_max_discharge")
+    sequence = tuple((entry["inverter_num"], entry["sequence"], entry["weight"]) for entry in kwargs.get("demand_sequence") or ())
+    key = (
+        tuple(tuple(get(inverter, name) for name in names) for inverter in inverters),
+        round(soc_total, 4),
+        kwargs.get("charge_minutes"),
+        kwargs.get("charge_soon", True),
+        round(kwargs.get("drain", 0.0), 4),
+        sequence,
+        id(kwargs.get("battery_charge_curve")),
+        id(kwargs.get("battery_discharge_curve")),
+    )
+    if key not in cache:
+        if len(cache) > 256:
+            cache.clear()
+        cache[key] = derive_fleet_power_curves(inverters, soc_total, **kwargs)
+        if stats is not None:
+            stats[1] += 1
+    elif stats is not None:
+        stats[0] += 1
+    return cache[key]
+
+
+def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, charge_minutes=None, charge_soon=True, drain=0.0, demand_sequence=()):
     """
     Build the aggregate battery power curves of a multi-inverter fleet from what each inverter can deliver at its own SoC (#830)
 
@@ -3052,6 +3155,7 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
         return None, None
 
     def get(inverter, name):
+        """The named field of an inverter given as an object or a dictionary"""
         return inverter[name] if isinstance(inverter, dict) else getattr(inverter, name)
 
     soc = [get(i, "soc_kw") for i in inverters]
@@ -3074,6 +3178,7 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
     members = range(len(soc))
 
     def percent(value, size):
+        """The value as a whole percent of the size, kept between 0 and 100"""
         return 0 if size <= 0 else min(max(int(round(100.0 * value / size)), 0), 100)
 
     start = soc
@@ -3082,7 +3187,31 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
     start_total = sum(start)
     # The charge curve starts from the same state: an inverter that the earlier windows filled drops out of the next one
     charge_from = start if charge_minutes else soc
-    charge_total = start_total if charge_minutes else soc_total
+    if not charge_soon:
+        # The next charge window is a long way off: the fleet will have run down towards its reserve by then
+        charge_from = [min(reserve[i], charge_from[i]) for i in members]
+    charge_total = sum(charge_from)
+
+    # Before the first export the house runs the fleet down. demand_sequence says in what order: inverters with the lowest
+    # sequence number supply the load first, in the proportions of their rates, and the next sequence takes over once those are at reserve
+    drifted = start
+    if drain > 0 and demand_sequence:
+        drifted = list(start)
+        left = drain
+        count = len(soc)
+        listed = [entry for entry in demand_sequence if 0 <= entry["inverter_num"] < count]
+        for level in sorted({entry["sequence"] for entry in listed}):
+            weights = [0.0] * count
+            for entry in listed:
+                if entry["sequence"] == level:
+                    weights[entry["inverter_num"]] = max(float(entry.get("weight", 100)), 0.0)
+            moved = _share_by_weight(left, [max(drifted[i] - reserve[i], 0.0) if weights[i] > 0 else 0.0 for i in members], weights)
+            drifted = [drifted[i] - moved[i] for i in members]
+            left -= sum(moved)
+        if left > 1e-9:
+            moved = _share_by_weight(left, [max(drifted[i] - reserve[i], 0.0) for i in members], rate_discharge)
+            drifted = [drifted[i] - moved[i] for i in members]
+    drifted_total = sum(drifted)
 
     charge_curve = {}
     discharge_curve = {}
@@ -3090,7 +3219,11 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
         target = cap_total * pc / 100.0
 
         # Discharge: down from the starting state (today's, or after a charge), or up from it if the target is above
-        if target <= start_total:
+        if drain > 0 and target <= drifted_total:
+            room = [max(drifted[i] - reserve[i], 0.0) for i in members]
+            moved = _share_by_weight(drifted_total - target, room, rate_discharge)
+            level = [drifted[i] - moved[i] for i in members]
+        elif target <= start_total:
             room = [max(start[i] - reserve[i], 0.0) for i in members]
             moved = _share_by_weight(start_total - target, room, rate_discharge)
             level = [start[i] - moved[i] for i in members]
@@ -4168,19 +4301,30 @@ def givenergy_model_is_hybrid(model):
     """
     Whether a GivEnergy inverter model name is a hybrid (PV on its own DC inputs): None when it cannot tell.
 
-    False when the lower-cased model contains "ac" or "aio", or any spelling of all-in-one ("All-in-One",
-    "All in One", "all_in_one", "AllInOne": matched with spaces, hyphens and underscores removed), else True. One
-    rule for every component that reads a GivEnergy model name (GE Cloud's device model, GivTCP's Invertor_Type,
-    the Gateway's inv.model), so they cannot disagree about the same box.
+    True when the lower-cased model contains the word "hybrid" ("Hybrid HV Gen3", "Gen 1 Hybrid"; it is checked
+    first, so the firmware's reserved "AIO Hybrid" class counts as hybrid). Otherwise False when it contains "ac" or "aio", or any spelling of
+    all-in-one ("All-in-One", "All in One", "all_in_one", "AllInOne": matched with spaces, hyphens and underscores
+    removed), and True when it has an "HY" model token as GE Cloud and GivEnergy's part numbers write it
+    ("GIV-HY5.0", "GIV-3HY-11", "ALPS HY-6.0-GL"). One rule for every component that reads a GivEnergy model name
+    (GE Cloud's device model, GivTCP's Invertor_Type, the Gateway's inv.model), so they cannot disagree about the
+    same box.
 
-    Unknown (None) for an empty or non-string model, and for a coordinator's own model - one containing "gateway",
-    or "ems" as a whole word ("Plant EMS", not "Systems") - since a Gateway or EMS says nothing about whether the
-    inverters it fronts are hybrid.
+    Unknown (None) for an empty or non-string model, for a coordinator's own model - one containing "gateway", or
+    "ems" as a whole word ("Plant EMS", not "Systems") - since a Gateway or EMS says nothing about whether the
+    inverters it fronts are hybrid, and for any other model that names neither, such as a PV-only unit, a Polar
+    (not supported), "Unknown", or a Gateway hub reporting its network-scan name ("GivEnergy WJ2330G027"). Unknown
+    leaves the inverter_hybrid switch as the user set it, rather than guessing hybrid.
     """
     if not isinstance(model, str) or not model:
         return None
     model = model.lower()
     if "gateway" in model or re.search(r"\bems\b", model):
         return None
+    if "hybrid" in model:
+        return True
     compact = model.replace(" ", "").replace("-", "").replace("_", "")
-    return not (("ac" in model) or ("aio" in model) or ("allinone" in compact))
+    if ("ac" in model) or ("aio" in model) or ("allinone" in compact):
+        return False
+    if re.search(r"(?:^|[^a-z])\d*hy(?:[^a-z]|$)", model):
+        return True
+    return None

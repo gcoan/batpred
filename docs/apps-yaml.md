@@ -1363,6 +1363,9 @@ Also, delete the [appropriate givtcp_rest inverter control line](#rest-interface
 geserial should be manually configured to be your AIO gateway serial number 'gwNNNNgZZZ' and all the geserial2 lines should be commented out in `apps.yaml`.
 You should also delete the [second givtcp_rest inverter control line](#rest-interface-inverter-control) so that Predbat controls the AIOs via the gateway.
 
+With [`givtcp_automatic`](#rest-interface-inverter-control) on (the default) Predbat does both of these for you: an AIO behind a gateway
+that fronts several AIOs is left to the gateway, and a gateway in front of a single AIO is left out in favour of the AIO's own endpoint.
+
 GivTCP version 3 is required for multiple AIOs or a 3-phase inverter, but it should be noted that GivTCP there are still compatibility issues between GivTCP and the 3-phase inverters.
 
 ## Historical data
@@ -1792,11 +1795,14 @@ the supplied Huawei and Sofar templates do this. A fixed value tells Predbat wha
 but Predbat cannot then change the reserve, so `switch.predbat_set_reserve_enable` has nothing to write to and Predbat logs a
 warning if something tries. This is true of any setting given a fixed value in place of an entity name.
 - **battery_temperature** - Defined the temperature of the battery in degrees C (default is 20 if not set).
-- **givtcp_battery_dod** - Optional depth of discharge for a GivTCP (REST) battery, one per inverter, default 1.0.
+- **givtcp_battery_dod** - Optional depth of discharge for a GivTCP (REST) battery, one per inverter.
 GivTCP does not report DoD, so set this if your battery cannot use its full nameplate capacity (e.g. 0.8 for an 80% DoD
-battery). Predbat publishes `battery_soh` (measured capacity / design capacity) and combines it with this value into
+battery). It defaults to 1.0, except for a directly connected All-in-One (device type code 80xx), where it defaults to
+13.5 divided by the capacity GivTCP reports, because GivTCP reports the AIO's gross capacity. Predbat publishes `battery_soh` (measured capacity / design capacity) and combines it with this value into
 `battery_dod_soh`, which `battery_scaling` is pointed at - so the planned battery size is design capacity x SoH x DoD.
 SoH comes from the per-module `Battery_Capacity` vs `Battery_Design_Capacity` the BMS reports under `Battery_Details`.
+A `battery_scaling` you set in `apps.yaml` wins over this: Predbat then plans with your value and ignores the reported SoH and `givtcp_battery_dod`.
+A `battery_scaling` of 1.0 (as older templates shipped) counts as not set, so discovery still applies.
 - **battery_calibration** - Optional sensor name reporting whether the battery is currently being calibrated (`on`/`off`).
 A calibration cycle deliberately drives the battery outside its normal SoC range, so while one is running any plan would be
 wrong and Predbat disables itself for that inverter. Leave unset if your inverter does not report this - an absent sensor
@@ -2067,6 +2073,21 @@ With `givtcp_automatic` on (the default) Predbat's discovery also sets **switch.
 `Invertor_Type`: off for an AC-coupled or All-in-One model, on for a hybrid, and left alone when the type is unknown (see
 [The hybrid setting](discovery-catalogue.md#the-hybrid-setting)). GivTCP did not set this switch before. A value you set by hand is put
 back on the next changed report (including after every restart); set [`inverter_hybrid_override`](#inverter_hybrid_override) to manage the switch yourself.
+
+With `givtcp_automatic` on, Predbat's discovery configures the inverters from what GivTCP reports, as it does for GivEnergy
+Cloud (see [Automatic configuration](discovery-catalogue.md#automatic-configuration)):
+
+- Each GivTCP endpoint that answers becomes a Predbat inverter, numbered in the order the endpoints answer. An endpoint that has
+  not answered yet is not configured until it does, and Predbat says so once in the log.
+- An inverter you configured by hand with a `givtcp_rest` entry (for example from the GivTCP template) is taken over by the GivTCP
+  inverter at that URL, so it is not configured twice. `givtcp_rest` itself is never changed.
+- `load_today`, `import_today`, `export_today`, `pv_today` and `export_limit` keep a value you set in `apps.yaml`.
+- If you also use GivEnergy Cloud (`ge_cloud_automatic`) for the same inverter, Predbat configures it once, from GivTCP, and leaves
+  GE Cloud running for its own data. Behind a GivEnergy EMS, GE Cloud configures the inverters instead, because GivTCP cannot drive an
+  EMS yet; the log says so.
+- A GivEnergy Gateway in front of two or more AIOs is configured as one inverter, through the Gateway, and an AIO endpoint behind it
+  is left alone. A Gateway in front of a single AIO cannot control it: the AIO's own endpoint is used, and if you have not listed one
+  in `givtcp_rest` Predbat warns you to add it.
 
 Note that Predbat will always retrieve inverter information via REST, this configuration only applies to how Predbat controls the inverter.
 
@@ -2879,6 +2900,9 @@ so set battery_scaling to 0.8 to report the correct usable capacity figure to Pr
 
 *TIP:* Likewise, if you have one or multiple GivEnergy All-in-Ones (AIOs),
 it will incorrectly report the 13.5kWh usable capacity of each AIO as 15.9kWh, so set battery_scaling to 0.85 to correct this.
+Divide 13.5 by the capacity your AIO actually reports, as some report a larger figure (around 16.8kWh, which needs 0.8).
+If Predbat talks to GivTCP over REST, it recognises a directly connected AIO and scales it to 13.5kWh usable by itself
+(see **givtcp_battery_dod**), so you can leave battery_scaling out or at 1.0. Any other battery_scaling you set is kept.
 
 If you are going to chart your battery SoC in Home Assistant then you may want to use **predbat.soc_kw_h0** as your current SoC (as this will be scaled)
 rather than the usual *givtcp_SERIAL_NUMBER_soc* GivTCP entity so everything lines up.
@@ -3025,9 +3049,27 @@ Predbat learns both grids from your battery's own history, automatically, and fa
 
 - **battery_rate_grid_auto** - set to `False` to plan with your `apps.yaml` curves only. The evidence is still gathered, so you can compare your curves with it on the Curves page.
 - **fleet_power_curves_enable** - Multi-inverter sites only. Has no impact on single-inverter sites. Default `False`. With this setting Off (False), Predbat plans a site with several inverters as one large battery. In practice the inverters don't run down or fill up together: an inverter with a smaller battery, a lower reserve, or a charge or discharge rate that you have overridden (for example held at zero) runs out, or fills, first. From that point the site can deliver only at the rate of the inverters that are left, and energy in an inverter that is held can't be delivered at all. Without this setting the plan keeps assuming the full rate from all inverters and counts that energy as available, so it can plan exports and avoid charges that the inverters can't deliver, and its cost estimate is too optimistic.<BR>
-  With this setting On (True), Predbat works out how much the whole site can deliver at each level of overall charge, and plans with that. When charging it starts from each inverter's current SoC, so an inverter that fills up first stops taking charge and the plan allows for the reduced rate of the inverters that are left. When discharging it also starts from each inverter's current SoC until the first charge window of an hour or more (consecutive slots count as one window), because until then nothing has evened the inverters out. After that window it starts from where the inverters will be once they have charged for the whole window, at their own rates and tapers, which is equally full if they all reach full and uneven if one runs out of time first. An inverter drops out of a discharge when it reaches its own reserve (so an inverter with a higher reserve drops out first), and an inverter whose discharge rate is held at zero keeps its energy, which can't be delivered. Plans become more cautious about what the site can deliver, and the estimated cost is more realistic.<BR>
-  Limitations: the limits are worked out once per plan from the inverters' current SoC levels and reserves, so a plan that swaps between charging and discharging several times can be wrong in either direction. The limits are made before the plans are tried, so the charge before a discharge is assumed to be the most the window allows: a plan that charges to a lower target than that leaves the inverters less full than the limits assume. Any charge window shorter than an hour, or a charge after the first long one, does not change the limits. Any charge/discharge rate override or reserve is assumed to last for the whole plan. The setting makes no difference with inverters with well balanced capacities and configurations.<BR>
+  With this setting On (True), Predbat works out how much the whole site can deliver at each level of overall charge, and plans with that. The limits are made for the stretch of the plan up to the end of each charge window of an hour or more (consecutive slots count as one window). Up to the end of the first one they start from each inverter's current SoC, so an inverter that fills up first stops taking charge when charging and one that has run down to its reserve stops delivering when discharging. After each window they start from where the inverters will be once they have charged for all the windows so far, at their own rates and tapers, which is equally full if they all reach full and uneven if one runs out of time first. A charge window that is more than three plan intervals away (90 minutes at the default 30) is assumed to start from inverters that have run down to their reserve, because the house will have drawn them down by then, and one that is open or soon to open starts from the current SoC. An inverter drops out of a discharge when it reaches its own reserve (so an inverter with a higher reserve drops out first), and an inverter whose discharge rate is held at zero keeps its energy, which can't be delivered. Plans become more cautious about what the site can deliver, and the estimated cost is more realistic.<BR>
+  Limitations: the limits are made from the inverters' current SoC levels and reserves and the charge windows held when each plan is tried, before the plan's own charge and discharge are known. The charge before a discharge is therefore assumed to be the most the windows allow: a plan that charges to a lower target than that leaves the inverters less full than the limits assume. A charge window shorter than an hour does not start a new stretch. The limits are for the energy in each slot, so they cannot allow for the power in part of a slot being above what the first inverter can deliver. Any charge/discharge rate override or reserve is assumed to last for the whole plan. The setting makes no difference with inverters with well balanced capacities and configurations.<BR>
+  What to expect: this is about whether the plan can be carried out, not about saving money. In a set of 96 test scenarios (six tariffs, summer and winter, four fleets, balanced and uneven starting charge, from one site's load and solar forecast) the plan with the setting Off counted on 34.5 kWh of forced charge and export that the inverters could not deliver, against 1.9 kWh with it On. Most scenarios gain nothing (in 56 of the 96 the plan was already deliverable); where there is a gain it is typically around 0.7 kWh a day and at most about 5 kWh. The gain is largest in winter, with inverters of different sizes, with an uneven starting charge (one inverter much emptier than the others), and on Go, Cosy or Flux with Agile export. It is nil for identical inverters and smallest on Agile import. A plan that charges to a low target with low power charge or export on can still be left up to a few kWh short.<BR>
   When to use it: it helps most when the inverters are different (different battery sizes, reserves, rates or held rates) or are often at different levels of charge, and the plan has a few clear charge and discharge periods a day, as on Octopus Cosy, Go or Flux. It helps least, and can occasionally plan a little worse, when the inverters are well matched and run level, or when the tariff makes the plan charge and discharge many times in a day (for example Agile import with Agile export, or a very cheap overnight rate with Agile export), because the limits are made once per plan and can't follow repeated cycles. In those cases leave it off.
+- **demand_discharge_sequence** - Multi-inverter sites with `fleet_power_curves_enable` On only. Default not set. When no battery is being exported, the house load is supplied from the batteries, but the inverters don't share it evenly: on some sites one inverter supplies it first and the others only take over once that one is empty. If you know that order, set it here and Predbat will allow for it when it works out what the site can deliver in a forced export that is some time away (a long wait gives the house time to run the first inverter down before the export). Each entry has `inverter_num` (the inverter, numbered from 0 as in the other apps.yaml lists), `sequence` (0 supplies the house first and the next number takes over once every inverter with the number before is at its reserve) and `weight` (the share of the load taken by each inverter that has the same sequence number, in proportion to the weights; default 100). If an inverter has run out, its share goes to the others with the same sequence number. Inverters you don't list come last and share the rest by their discharge rates. For example, inverter 2 first, then inverters 0 and 1 at three to one:<BR>
+
+```yaml
+demand_discharge_sequence:
+  - inverter_num: 2
+    sequence: 0
+    weight: 100
+  - inverter_num: 0
+    sequence: 1
+    weight: 75
+  - inverter_num: 1
+    sequence: 1
+    weight: 25
+```
+
+  The sequence only changes the plan when an inverter runs down before the export, so with charging just before each export it makes no difference. It is worked out per slot from the energy, not the power, so it can't show a second inverter helping with a load above the first one's rate.
+
 - **battery_rate_grid_history_days** - how many days of history the first scan reads (default 28). A long first read bypasses Predbat's history cache, so it does not keep that much history in memory afterwards.
 - **battery_rate_grid_scan_days** - how many days each daily scan reads (default 2).
 
