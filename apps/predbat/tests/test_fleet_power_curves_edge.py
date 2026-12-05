@@ -15,7 +15,8 @@ from types import SimpleNamespace
 from const import PREDICT_STEP
 from prediction import Prediction
 from tests.test_fleet_power_curves import _inverter
-from utils import derive_fleet_power_curves, fleet_charge_opens_in, fleet_charge_windows_ahead, parse_demand_sequence
+from userinterface import DEBUG_YAML_LOADER
+from utils import derive_fleet_power_curves, fleet_charge_opens_in, fleet_charge_windows_ahead, fleet_curves_cached, parse_demand_sequence
 
 
 def _valid_entries(entries, num_inverters):
@@ -530,4 +531,41 @@ def test_fleet_planner_on_off(my_predbat):
                     failed = True
     finally:
         scenario_predbat.inverters, scenario_predbat.fleet_power_curves_enable, scenario_predbat.fleet_demand_sequence = saved
+    return failed
+
+
+def test_fleet_debug_dump(my_predbat):
+    """
+    Test that the debug dump still loads when the fleet option has built curves: the cache of derived curves has tuple keys that
+    the replay loader cannot read, so it must be left out of the dump (it is rebuilt by the plan)
+    """
+    failed = False
+    saved = getattr(my_predbat, "fleet_curves_memory", None)
+    try:
+        my_predbat.fleet_curves_memory = {}
+        fleet_curves_cached(my_predbat.fleet_curves_memory, [_inverter(2, 10), _inverter(8, 10)], 10)
+        if not my_predbat.fleet_curves_memory:
+            print("ERROR: The test needs a cache with a curve in it")
+            failed = True
+        text = my_predbat.create_debug_yaml(write_file=False)
+        loader = DEBUG_YAML_LOADER(text)
+        try:
+            debug = loader.get_single_data()
+        except Exception as error:  # pylint: disable=broad-except
+            print("ERROR: A debug dump written with fleet curves built could not be loaded: {!r}".format(error))
+            return True
+        finally:
+            loader.dispose()
+        if "fleet_curves_memory" in debug:
+            print("ERROR: The debug dump should not carry the cache of fleet curves")
+            failed = True
+        if "fleet_power_curves_enable" not in debug or "fleet_demand_sequence" not in debug:
+            print("ERROR: The debug dump should carry the fleet settings so a replay uses them")
+            failed = True
+    finally:
+        if saved is None:
+            if hasattr(my_predbat, "fleet_curves_memory"):
+                del my_predbat.fleet_curves_memory
+        else:
+            my_predbat.fleet_curves_memory = saved
     return failed
