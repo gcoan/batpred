@@ -216,7 +216,7 @@ HISTORY_TABLE_SLOT_MINUTES = 5
 # A container this page has never been told about still reaches the summary (see
 # _discovery_glance_html), but test_component_discovery_places_every_container fails until it is placed.
 DISCOVERY_GLANCE_CONTAINERS = ("hardware_ids", "account_ids", "info", "ratings", "coverage", "tariff", "capabilities")
-DISCOVERY_FOLDED_CONTAINERS = ("entities",)
+DISCOVERY_FOLDED_CONTAINERS = ("entities", "extra_entities")
 
 # Status-map entries (Coordinator._component_status) for a component with nothing to show, in words:
 # the short form for a card's Discovery line, and a sentence for the pop-up. A load_error entry is filed
@@ -779,6 +779,7 @@ class WebInterface(ComponentBase):
         app.router.add_post("/chat/rename", self.chat_page.html_chat_rename)
         app.router.add_post("/chat/delete", self.chat_page.html_chat_delete)
         app.router.add_get("/chat/history", self.chat_page.html_chat_history)
+        app.router.add_post("/chat/system-context", self.chat_page.html_chat_system_context)
         app.router.add_post("/chat/send", self.chat_page.html_chat_send)
         app.router.add_get("/chat/stream", self.chat_page.html_chat_stream)
         app.router.add_post("/chat/confirm", self.chat_page.html_chat_confirm)
