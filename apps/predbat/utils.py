@@ -3032,6 +3032,19 @@ def fleet_charge_opens_in(charge_windows, minute):
     return min(waits) if waits else None
 
 
+def _whole_number(value):
+    """
+    A whole number from an apps.yaml value: an integer, a float or a string that is a whole number. Booleans, fractions, NaN and infinity are
+    refused (ValueError), as they are almost certainly a mistake for an inverter or sequence number.
+    """
+    if isinstance(value, bool):
+        raise ValueError("a boolean is not a whole number")
+    number = float(value)
+    if not math.isfinite(number) or number != int(number):
+        raise ValueError("not a whole number")
+    return int(number)
+
+
 def parse_demand_sequence(raw, count):
     """
     Validate the demand_discharge_sequence setting: the order in which the inverters supply the house when nothing is being
@@ -3055,10 +3068,12 @@ def parse_demand_sequence(raw, count):
     seen = set()
     for item in raw:
         try:
-            inverter_num = int(item["inverter_num"])
-            sequence = int(item["sequence"])
+            inverter_num = _whole_number(item["inverter_num"])
+            sequence = _whole_number(item["sequence"])
             weight = float(item.get("weight", 100))
-        except (TypeError, ValueError, KeyError, AttributeError):
+            if not math.isfinite(weight):
+                raise ValueError("weight is not a finite number")
+        except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
             warnings.append("demand_discharge_sequence entry {} needs a whole inverter_num and sequence, and a numeric weight".format(item))
             continue
         if inverter_num < 0 or inverter_num >= count:
