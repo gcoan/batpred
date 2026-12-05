@@ -233,14 +233,27 @@ def test_fleet_power_curves_log(my_predbat):
         failed = True
 
     my_predbat.fleet_power_curves_enable = True
-    my_predbat.prediction = SimpleNamespace(fleet_charge_fractions={}, fleet_discharge_fractions={0: 0.0, 1: 0.0})
+    saved_sequence = my_predbat.fleet_demand_sequence
+    my_predbat.fleet_demand_sequence = [{"inverter_num": 1, "sequence": 0, "weight": 100.0}]
+    discharge = {0: 0.0, 1: 0.0}
+    my_predbat.prediction = SimpleNamespace(
+        fleet_charge_fractions={},
+        fleet_discharge_fractions=discharge,
+        fleet_soon_minutes=90,
+        fleet_cache_stats=[1, 2],
+        fleet_build_seconds=0.0012,
+        fleet_stage_info=[(0, 0, True, 0.0, {}, discharge), (120, 120, False, 3.5, {}, {})],
+    )
     my_predbat.log_fleet_power_curves()
     my_predbat.log_fleet_power_curves()
     notices = [message for message in messages if "enabled for 2 inverters" in message]
-    limits = [message for message in messages if "charge limit no limit; discharge limit 0-1% 0.0" in message]
-    if len(notices) != 1 or len(limits) != 2:
-        print("ERROR: Expected one notice and a limits line each plan run, got {}".format(messages))
+    limits = [message for message in messages if "from now: charging starts from the inverters as they are, house drain 0.0 kWh" in message and "charge limit no limit; discharge limit 0-1% 0.0" in message]
+    later = [message for message in messages if "after charge windows ending" in message and "up to 120 minutes of charge" in message and "run down to reserve, house drain 3.5 kWh" in message]
+    summary = [message for message in messages if "2 stretches" in message and "within 90 minutes" in message and "inverter 1 sequence 0 weight 100" in message and "2 curves built and 1 reused in 1.2 ms" in message]
+    if len(notices) != 1 or len(limits) != 2 or len(later) != 2 or len(summary) != 2:
+        print("ERROR: Expected one notice and a summary and a line for each stretch each plan run, got {}".format(messages))
         failed = True
+    my_predbat.fleet_demand_sequence = saved_sequence
 
     del messages[:]
     my_predbat.prediction = SimpleNamespace(fleet_charge_fractions=None, fleet_discharge_fractions=None)
