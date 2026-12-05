@@ -3080,6 +3080,7 @@ def fleet_curves_cached(cache, inverters, soc_total, **kwargs):
     """
 
     def get(inverter, name):
+        """The named field of an inverter given as an object or a dictionary"""
         return inverter[name] if isinstance(inverter, dict) else getattr(inverter, name)
 
     names = ("soc_kw", "soc_max", "reserve", "battery_rate_max_charge", "battery_rate_max_discharge")
@@ -3134,6 +3135,7 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
         return None, None
 
     def get(inverter, name):
+        """The named field of an inverter given as an object or a dictionary"""
         return inverter[name] if isinstance(inverter, dict) else getattr(inverter, name)
 
     soc = [get(i, "soc_kw") for i in inverters]
@@ -3156,6 +3158,7 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
     members = range(len(soc))
 
     def percent(value, size):
+        """The value as a whole percent of the size, kept between 0 and 100"""
         return 0 if size <= 0 else min(max(int(round(100.0 * value / size)), 0), 100)
 
     start = soc

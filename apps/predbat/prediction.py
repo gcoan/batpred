@@ -208,7 +208,9 @@ class Prediction(PredictionBatch):
                 export_windows = getattr(base, "export_window_best", None)
 
                 def fleet_drain(offset):
-                    # kWh the house takes from the fleet between this offset and the next export window opening, if that is a while off
+                    """
+                    kWh the house takes from the fleet between this offset and the next export window opening, if that is a while off
+                    """
                     wait = fleet_charge_opens_in(export_windows, base.minutes_now + offset)
                     if not demand_sequence or wait is None or wait <= self.fleet_soon_minutes:
                         return 0.0
