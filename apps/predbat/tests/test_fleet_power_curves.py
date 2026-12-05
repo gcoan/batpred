@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from const import PREDICT_STEP
 from prediction import Prediction
-from utils import derive_fleet_power_curves, describe_fleet_fractions, fleet_charge_windows_ahead
+from utils import derive_fleet_power_curves, describe_fleet_fractions, fleet_charge_opens_in, fleet_charge_windows_ahead, fleet_curves_cached, parse_demand_sequence
 
 
 def _inverter(soc, cap, reserve_percent=4, rate_kw=2.6):
@@ -251,3 +251,68 @@ def test_fleet_power_curves_log(my_predbat):
 
     my_predbat.log, my_predbat.prediction, my_predbat.inverters, my_predbat.fleet_power_curves_enable, my_predbat.fleet_power_curves_logged = saved
     return failed
+
+
+def test_fleet_demand_sequence(my_predbat):
+    """
+    Test the demand_discharge_sequence setting and the curves that use it: the validation of the setting, the order the house runs the fleet down
+    in, the charge curve for a window that is a long way off, the time to the next window and the cache of derived curves
+    """
+    failed = False
+
+    entries, warnings = parse_demand_sequence([{"inverter_num": 2, "sequence": 0}, {"inverter_num": 0, "sequence": 1, "weight": 75}], 3)
+    if entries != [{"inverter_num": 2, "sequence": 0, "weight": 100.0}, {"inverter_num": 0, "sequence": 1, "weight": 75.0}] or warnings:
+        print("ERROR: A valid demand sequence should be kept with a default weight of 100: {} {}".format(entries, warnings))
+        failed = True
+    entries, warnings = parse_demand_sequence([{"inverter_num": 0, "sequence": 0}, {"inverter_num": 5, "sequence": 0}, {"inverter_num": 1, "sequence": -1}, {"inverter_num": 2, "sequence": 1, "weight": 0}, {"inverter_num": 0, "sequence": 2}, "x"], 3)
+    if entries != [{"inverter_num": 0, "sequence": 0, "weight": 100.0}] or len(warnings) != 5:
+        print("ERROR: Invalid demand sequence entries should be skipped with a warning each: {} {}".format(entries, warnings))
+        failed = True
+    if parse_demand_sequence(None, 3) != ([], []) or parse_demand_sequence([], 3) != ([], []) or len(parse_demand_sequence("x", 3)[1]) != 1:
+        print("ERROR: An empty demand sequence is not an error and one that is not a list is")
+        failed = True
+
+    # Three inverters at 8 kWh, the third supplying the house first and then the first two at 3:1
+    inverters = [_inverter(8, 10, rate_kw=3.0), _inverter(8, 10, rate_kw=3.0), _inverter(8, 10, rate_kw=3.0)]
+    sequence = [{"inverter_num": 2, "sequence": 0, "weight": 100}, {"inverter_num": 0, "sequence": 1, "weight": 75}, {"inverter_num": 1, "sequence": 1, "weight": 25}]
+    for drain, expected in ((0.0, "0-4% 0.0"), (6.0, "0-4% 0.0, 5-44% 0.67"), (10.0, "0-4% 0.0, 5-8% 0.33, 9-46% 0.67")):
+        _, discharge = derive_fleet_power_curves(inverters, 24, drain=drain, demand_sequence=sequence)
+        if describe_fleet_fractions(discharge) != expected:
+            print("ERROR: Draining {} kWh in sequence should give {} but got {}".format(drain, expected, describe_fleet_fractions(discharge)))
+            failed = True
+    _, without = derive_fleet_power_curves(inverters, 24, drain=6.0)
+    _, none_listed = derive_fleet_power_curves(inverters, 24, drain=6.0, demand_sequence=[])
+    if without != none_listed or describe_fleet_fractions(without) != "0-4% 0.0":
+        print("ERROR: Without a demand sequence the fleet should be left where it is: {}".format(describe_fleet_fractions(without)))
+        failed = True
+
+    # A charge window a long way off starts from a fleet that has run down; one that is open or close starts from the state now
+    inverters = [_inverter(5, 10, rate_kw=3.0), _inverter(5, 10, rate_kw=3.0), _inverter(8, 10, rate_kw=3.0)]
+    for args, expected in (({}, "80-99% 0.67, 100% 0.0"), ({"charge_soon": False}, "100% 0.0"), ({"charge_minutes": 120}, "100% 0.0")):
+        charge, _ = derive_fleet_power_curves(inverters, 18, **args)
+        if describe_fleet_fractions(charge) != expected:
+            print("ERROR: Charge curve for {} should be {} but got {}".format(args, expected, describe_fleet_fractions(charge)))
+            failed = True
+
+    windows = [{"start": 600, "end": 700}, {"start": 300, "end": 400}]
+    if fleet_charge_opens_in(windows, 200) != 100 or fleet_charge_opens_in(windows, 350) != 0 or fleet_charge_opens_in(windows, 710) is not None or fleet_charge_opens_in(None, 0) is not None:
+        print("ERROR: Unexpected time to the next window: {} {} {}".format(fleet_charge_opens_in(windows, 200), fleet_charge_opens_in(windows, 350), fleet_charge_opens_in(windows, 710)))
+        failed = True
+
+    cache = {}
+    first = fleet_curves_cached(cache, inverters, 18, charge_soon=False)
+    if fleet_curves_cached(cache, inverters, 18, charge_soon=False) is not first or len(cache) != 1:
+        print("ERROR: The same inputs should give the cached curves")
+        failed = True
+    if fleet_curves_cached(cache, inverters, 18, charge_soon=True) is first or len(cache) != 2:
+        print("ERROR: Different inputs should not share cached curves")
+        failed = True
+    inverters[0]["soc_kw"] = 6
+    if fleet_curves_cached(cache, inverters, 18, charge_soon=False) is first:
+        print("ERROR: A change in an inverter's SoC should not give cached curves")
+        failed = True
+    if first != derive_fleet_power_curves(inverters[:0] + [_inverter(5, 10, rate_kw=3.0), _inverter(5, 10, rate_kw=3.0), _inverter(8, 10, rate_kw=3.0)], 18, charge_soon=False):
+        print("ERROR: Cached curves should be those that derive_fleet_power_curves gives")
+        failed = True
+    return failed
+

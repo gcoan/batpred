@@ -2880,6 +2880,7 @@ APPS_SCHEMA = {
     "battery_discharge_power_curve_default": {"type": "int_float_dict"},
     "battery_rate_grid_auto": {"type": "boolean"},
     "fleet_power_curves_enable": {"type": "boolean"},
+    "demand_discharge_sequence": {"type": "dict_list"},
     "battery_rate_grid_history_days": {"type": "integer", "zero": False},
     "battery_rate_grid_scan_days": {"type": "integer", "zero": False},
     "pv_calibration_history_days": {"type": "integer", "zero": False},

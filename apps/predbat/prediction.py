@@ -21,7 +21,7 @@ from datetime import timedelta
 from const import KEEP_TARGET_MIN_RATE, PREDICT_STEP, PV_SCENARIO_NOMINAL, PV_SCENARIO_PV10, PV_SCENARIO_PV90, RUN_EVERY, TIME_FORMAT, EXPORT_LIMIT_FREEZE, EXPORT_LIMIT_IDLE, EXPORT_MODE_TARGET, EXPORT_MODE_FREEZE, EXPORT_MODE_IDLE
 
 from utils import (
-    derive_fleet_power_curves,
+    fleet_curves_cached,
     fleet_charge_windows_ahead,
     fleet_charge_opens_in,
     FLEET_CHARGE_SOON_INTERVALS,
@@ -208,12 +208,12 @@ class Prediction(PredictionBatch):
                         return 0.0
                     return sum(max(load_minutes_step.get(m, 0) - pv_forecast_minute_step.get(m, 0), 0) for m in range(offset, offset + wait, 5))
 
-                self.fleet_charge_fractions, self.fleet_discharge_fractions = derive_fleet_power_curves(inverters, self.soc_kw, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now), drain=fleet_drain(0), demand_sequence=demand_sequence)
+                self.fleet_charge_fractions, self.fleet_discharge_fractions = fleet_curves_cached(self.fleet_curve_cache(base), inverters, self.soc_kw, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now), drain=fleet_drain(0), demand_sequence=demand_sequence)
                 if self.fleet_discharge_fractions is not None:
                     # Today's imbalance holds until the first charge window long enough to level the fleet; after each window the
                     # inverters are where all the charge so far leaves them (the most the windows allow, as the curves are made before the plans)
                     self.fleet_stage_ends = [end for end, _ in stages]
-                    staged = [derive_fleet_power_curves(inverters, self.soc_kw, charge_minutes=minutes, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now + end), drain=fleet_drain(end), demand_sequence=demand_sequence) for end, minutes in stages]
+                    staged = [fleet_curves_cached(self.fleet_curve_cache(base), inverters, self.soc_kw, charge_minutes=minutes, charge_soon=self.fleet_charge_soon(charge_windows, base.minutes_now + end), drain=fleet_drain(end), demand_sequence=demand_sequence) for end, minutes in stages]
                     self.fleet_charge_stages = [curve[0] for curve in staged]
                     self.fleet_discharge_stages = [curve[1] for curve in staged]
             self.battery_temperature = base.battery_temperature
@@ -578,6 +578,14 @@ class Prediction(PredictionBatch):
             end_socs = export_end_soc_from_series(predict_soc, export_window, self.minutes_now, export_limits)
             self.prediction_cache_export_end[key] = end_socs
         return end_socs
+
+    def fleet_curve_cache(self, base):
+        """
+        The dictionary of derived fleet curves kept on the base object, so each plan's many Prediction objects share them
+        """
+        if not hasattr(base, "fleet_curves_memory"):
+            base.fleet_curves_memory = {}
+        return base.fleet_curves_memory
 
     def fleet_charge_soon(self, charge_windows, minute):
         """

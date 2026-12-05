@@ -3032,6 +3032,75 @@ def fleet_charge_opens_in(charge_windows, minute):
     return min(waits) if waits else None
 
 
+def parse_demand_sequence(raw, count):
+    """
+    Validate the demand_discharge_sequence setting: the order in which the inverters supply the house when nothing is being
+    exported, as a list of {inverter_num, sequence, weight}. Inverters with the lowest sequence number supply the load first, in
+    proportion to their weights, and the next sequence number takes over once those are at reserve.
+
+    Args:
+        raw: the setting as read from apps.yaml (anything; None or empty means not set)
+        count: the number of inverters
+
+    Returns:
+        (entries, warnings): the usable entries as dictionaries with integer inverter_num and sequence and a positive float
+        weight (default 100), and a message for each entry that was skipped
+    """
+    entries = []
+    warnings = []
+    if not raw:
+        return entries, warnings
+    if not isinstance(raw, list):
+        return entries, ["demand_discharge_sequence should be a list of entries with inverter_num, sequence and weight"]
+    seen = set()
+    for item in raw:
+        try:
+            inverter_num = int(item["inverter_num"])
+            sequence = int(item["sequence"])
+            weight = float(item.get("weight", 100))
+        except (TypeError, ValueError, KeyError, AttributeError):
+            warnings.append("demand_discharge_sequence entry {} needs a whole inverter_num and sequence, and a numeric weight".format(item))
+            continue
+        if inverter_num < 0 or inverter_num >= count:
+            warnings.append("demand_discharge_sequence entry {} is for inverter {} but there are {} inverters (numbered from 0)".format(item, inverter_num, count))
+        elif sequence < 0 or weight <= 0:
+            warnings.append("demand_discharge_sequence entry {} needs a sequence of 0 or more and a weight above 0".format(item))
+        elif inverter_num in seen:
+            warnings.append("demand_discharge_sequence lists inverter {} more than once, using the first entry".format(inverter_num))
+        else:
+            seen.add(inverter_num)
+            entries.append({"inverter_num": inverter_num, "sequence": sequence, "weight": weight})
+    return entries, warnings
+
+
+def fleet_curves_cached(cache, inverters, soc_total, **kwargs):
+    """
+    derive_fleet_power_curves(), remembering the answer. A plan builds the curves for every plan it tries, but they depend only on
+    the inverters, the windows ahead and the settings, so there are a handful of different ones: cache is a dictionary kept by the caller.
+    """
+
+    def get(inverter, name):
+        return inverter[name] if isinstance(inverter, dict) else getattr(inverter, name)
+
+    names = ("soc_kw", "soc_max", "reserve", "battery_rate_max_charge", "battery_rate_max_discharge")
+    sequence = tuple((entry["inverter_num"], entry["sequence"], entry["weight"]) for entry in kwargs.get("demand_sequence") or ())
+    key = (
+        tuple(tuple(get(inverter, name) for name in names) for inverter in inverters),
+        round(soc_total, 4),
+        kwargs.get("charge_minutes"),
+        kwargs.get("charge_soon", True),
+        round(kwargs.get("drain", 0.0), 4),
+        sequence,
+        id(kwargs.get("battery_charge_curve")),
+        id(kwargs.get("battery_discharge_curve")),
+    )
+    if key not in cache:
+        if len(cache) > 256:
+            cache.clear()
+        cache[key] = derive_fleet_power_curves(inverters, soc_total, **kwargs)
+    return cache[key]
+
+
 def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, battery_discharge_curve=None, charge_minutes=None, charge_soon=True, drain=0.0, demand_sequence=()):
     """
     Build the aggregate battery power curves of a multi-inverter fleet from what each inverter can deliver at its own SoC (#830)
@@ -3112,7 +3181,7 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
             weights = [0.0] * count
             for entry in listed:
                 if entry["sequence"] == level:
-                    weights[entry["inverter_num"]] = max(float(entry.get("rate", 100)), 0.0)
+                    weights[entry["inverter_num"]] = max(float(entry.get("weight", 100)), 0.0)
             moved = _share_by_weight(left, [max(drifted[i] - reserve[i], 0.0) if weights[i] > 0 else 0.0 for i in members], weights)
             drifted = [drifted[i] - moved[i] for i in members]
             left -= sum(moved)

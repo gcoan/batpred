@@ -24,6 +24,7 @@ from utils import (
     battery_temperature_entities,
     clock_change_minutes,
     minutes_to_time,
+    parse_demand_sequence,
     str2time,
     dp1,
     dp2,
@@ -5221,6 +5222,9 @@ class Fetch:
         self.battery_temperature_discharge_curve = self.validate_curve(self.args.get("battery_temperature_discharge_curve", {}), "battery_temperature_discharge_curve")
         self.battery_rate_grid_auto = bool(self.get_arg("battery_rate_grid_auto", True))
         self.fleet_power_curves_enable = bool(self.get_arg("fleet_power_curves_enable", False))
+        self.fleet_demand_sequence, sequence_warnings = parse_demand_sequence(self.get_arg("demand_discharge_sequence", [], indirect=False), int(self.get_arg("num_inverters", 1)))
+        for warning in sequence_warnings:
+            self.log("Warn: {}".format(warning))
         # How much history the rate grid scans read: the first (and any until one succeeds) and the daily ones
         self.battery_rate_grid_history_days = max(int(self.get_arg("battery_rate_grid_history_days", BATTERY_RATE_GRID_FIRST_SCAN_DAYS)), 1)
         self.battery_rate_grid_scan_days = max(int(self.get_arg("battery_rate_grid_scan_days", BATTERY_RATE_GRID_DAILY_SCAN_DAYS)), 1)
