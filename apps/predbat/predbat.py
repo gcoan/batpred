@@ -1583,7 +1583,7 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         # Value upcoming saving sessions against their baseline using the plan just made (#2090)
         self.update_saving_session_reward()
         # And, when planning against the baseline is on, check the plan should price the sessions in (#2090)
-        self.choose_saving_session_plan()
+        self.choose_saving_session_plan(recomputed=recompute)
 
         # Persist new or previously unsaved plans so the next startup can restore them.
         if self.plan_valid:
