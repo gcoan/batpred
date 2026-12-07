@@ -509,6 +509,22 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         self.octopus_free_slots = []
         self.octopus_saving_slots = []
         self.octopus_saving_joined_events = []
+        self.octopus_saving_available_events = []
+        self.saving_baseline = None
+        self.saving_session_baselines = []
+        self.saving_session_rewards = []
+        self.import_kwh_time_best = {}
+        self.export_kwh_time_best = {}
+        self.import_kwh_time_saving = {}
+        self.export_kwh_time_saving = {}
+        self.saving_plan_unpriced = set()
+        self.saving_plan_key = None
+        self.saving_plan_evaluated = None
+        self.saving_plan_comparison = None
+        self.saving_plan_force_replan = False
+        self.rate_import_display = None
+        self.rate_export_display = None
+        self.saving_display_saved = None
         self.car_charging_slots = []
         self.car_charging_now_slots = []
         self.reserve = 0
@@ -1546,6 +1562,10 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         if sensor_force_replan:
             self.log("Sensor changes require a replan, will recompute the plan")
             recompute = True
+        if self.saving_plan_force_replan:
+            self.log("Saving session plan changed whether the sessions are priced in, will recompute the plan")
+            self.saving_plan_force_replan = False
+            recompute = True
 
         # Open the control-ledger cycle BEFORE the first inverter read. fetch_inverter_data()
         # runs update_status(), which writes scheduled_charge_enable through write_and_poll_switch
@@ -1583,6 +1603,11 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
 
         # Calculate the new plan (or re-use existing)
         recompute = self.calculate_plan(recompute=recompute)
+
+        # Value upcoming saving sessions against their baseline using the plan just made (#2090)
+        self.update_saving_session_reward()
+        # And, when planning against the baseline is on, check the plan should price the sessions in (#2090)
+        self.choose_saving_session_plan()
 
         # Persist new or previously unsaved plans so the next startup can restore them.
         if self.plan_valid:
