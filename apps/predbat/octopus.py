@@ -92,6 +92,8 @@ _ATTRIBUTE_UNSET = object()
 # that second plan changes beyond what Compare already puts back. A switch between planning with and without the
 # sessions priced in needs metric_min_improvement_plan in its favour, the margin any new plan must beat the old by
 SAVING_PLAN_REEVALUATE_MINUTES = 30
+# Attribute names the sessions on predbat.saving_session_baseline are published under, where they differ from the in-memory ones
+SAVING_SESSION_PUBLISHED_NAMES = {"baseline": "baseline_kwh", "predicted_net": "predicted_net_kwh"}
 SAVING_PLAN_EXTRA_STATE = (
     "rate_import",
     "rate_export",
@@ -6574,7 +6576,8 @@ class Octopus:
                 "icon": "mdi:transmission-tower-export",
                 "history_days": self.saving_baseline.history_days() if self.saving_baseline else 0,
                 "next_expected_reward_pence": next_reward,
-                "sessions": sessions,
+                # Published with their units in the names; the in-memory sessions keep the short ones
+                "sessions": [{SAVING_SESSION_PUBLISHED_NAMES.get(key, key): value for key, value in session.items()} for session in sessions],
                 # Only meaningful once choose_saving_session_plan() has compared the two plans; otherwise unset
                 "plan_with_session": None if self.saving_plan_comparison is None else not self.saving_plan_unpriced,
                 "plan_comparison": self.saving_plan_comparison,
@@ -6754,7 +6757,7 @@ class Octopus:
             for name, value in saved.items():
                 setattr(self, name, value)
 
-    def choose_saving_session_plan(self):
+    def choose_saving_session_plan(self, recomputed=True):
         """
         Plan joined saving sessions against their baselines (#2090), when octopus_saving_session_baseline is on.
 
@@ -6763,7 +6766,9 @@ class Octopus:
         baseline, the plan is also made without them priced in, and each plan is costed with the reward Octopus
         would actually pay on its predicted net import. The cheaper one is used from the next cycle on, by
         changing which sessions fetch prices in; a switch needs metric_min_improvement_plan in its favour. The
-        second plan is made at most every SAVING_PLAN_REEVALUATE_MINUTES, or when the sessions change.
+        second plan is made at most every SAVING_PLAN_REEVALUATE_MINUTES, or when the sessions change, and only
+        in a cycle whose plan was itself just optimised (recomputed): a plan kept from an earlier cycle can be
+        stale, and comparing it with a freshly optimised one would favour whichever plan was made second.
         """
         enabled = self.get_arg("octopus_saving_session_baseline", False)
         if not enabled or "octopus_saving_session" not in self.args or self.saving_baseline is None:
@@ -6792,6 +6797,9 @@ class Octopus:
             return
         key = tuple(sorted(candidates))
         if self.saving_plan_key == key and self.saving_plan_evaluated and (self.now_utc - self.saving_plan_evaluated) < timedelta(minutes=SAVING_PLAN_REEVALUATE_MINUTES):
+            return
+        if not recomputed:
+            # Wait for a cycle that optimises the plan afresh, so both plans compared are equally up to date
             return
         priced_now = not (self.saving_plan_unpriced & candidates)
         cost_now, values_now = self.saving_plan_true_cost(priced_now, candidates)

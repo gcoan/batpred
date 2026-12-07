@@ -230,13 +230,19 @@ From this it calculates each upcoming session's baseline the way Octopus does (N
 - Half hours are matched by UK clock time, so baselines stay correct across the clocks changing.
 
 The baseline of each upcoming session is published in **predbat.saving_session_baseline**: the state is the next session's total baseline (kWh of net import - negative means
-you normally export at that time), and the `sessions` attribute lists every upcoming joined or available session with its per-half-hour baseline. A session shows no baseline
-until there is enough history (about a week of weekdays, or four weekends); on a new install Predbat starts from whatever import/export history Home Assistant already holds.
+you normally export at that time), and the `sessions` attribute lists every upcoming joined or available session with its per-half-hour baseline
+(`baseline_kwh`, net import per half hour, so negative means export). A session shows no baseline
+until there is enough history: at least 5 eligible weekdays for a weekday session, or 4 eligible weekend or bank holiday days for a weekend one.
+
+Building that history takes time. On a new install Predbat starts from whatever import and export history Home Assistant already holds, usually only 7 to 10 days,
+and then adds each day as it goes. Every session day is left out, so when Octoplus runs sessions on most weekdays, as it often does in cold spells, it can take
+several weeks to collect 5 eligible weekdays. Until then sessions are planned as before, with the session rate on every kWh, and the sensor shows the baseline as
+unknown.
 
 The baseline is built from your own import and export sensors (as configured for Predbat), not Octopus's meter readings, so it is only as accurate as those sensors.
 
 Once a plan has been made, each session in `sessions` also shows how the plan would do against its baseline: the plan's net import per half hour
-(`predicted_net`), whether each half hour beats the baseline (`beats_baseline`), the `expected_reward_pence` and `expected_octopoints`, what Predbat's plan
+(`predicted_net_kwh`), whether each half hour beats the baseline (`beats_baseline`), the `expected_reward_pence` and `expected_octopoints`, what Predbat's plan
 currently credits the session with (`plan_assumed_pence`: the session rate on every kWh exported, with no baseline) and the difference (`correction_pence`).
 `next_expected_reward_pence` is the expected reward for the next joined session. Octopus only pays for the energy beyond the baseline in each half hour, so
 the expected reward is usually well below what the plan assumes. Sessions from the Octopus Energy integration, which only lists Power Down sessions there, show `event_type` as `TURN_DOWN`.
