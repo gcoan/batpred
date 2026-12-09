@@ -569,3 +569,50 @@ def test_fleet_debug_dump(my_predbat):
         else:
             my_predbat.fleet_curves_memory = saved
     return failed
+
+
+def test_fleet_reserve_reachable(my_predbat):
+    """
+    The fleet's discharge curve must let the battery run down to its reserve, and its charge curve up to full.
+
+    The simulator looks a curve up at the SoC rounded to a whole percent, so an entry sampled exactly at the reserve percent
+    (or at 100%) is zero for every SoC within half a percent of it. Stepping a house load off the battery then stopped about 0.15 kWh
+    short of the reserve, and a plan that used the battery at 19:30 ended up costing a little more than one that froze it for half an
+    hour, so the optimiser chose a freeze charge with the batteries still holding energy (8 Dec 2026, 12.4 + 9.5 + 8.2 kWh fleet)
+    """
+    failed = False
+    fleets = (
+        [(12.408, 12.408), (9.523, 9.523), (8.192, 8.192)],
+        [(12.408, 6.0), (9.523, 3.0), (8.192, 0.4)],
+        [(10.0, 10.0), (10.0, 10.0)],
+        [(5.0, 2.0), (13.5, 13.5)],
+    )
+    for fleet in fleets:
+        inverters = [_inverter(soc, cap) for cap, soc in fleet]
+        total = sum(cap for cap, _ in fleet)
+        reserve_total = total * 0.04
+        soc_total = sum(soc for _, soc in fleet)
+        charge, discharge = derive_fleet_power_curves(inverters, soc_total)
+        rate_total = sum(2.6 for _ in fleet)
+
+        # House load only: step down from where the fleet is for a day and see where it stops, five minutes at a time
+        soc = soc_total
+        for _ in range(24 * 12):
+            percent = min(max(int(round(100.0 * soc / total)), 0), 100)
+            power = rate_total * discharge.get(percent, 1.0)
+            soc -= min(2.0 * 5 / 60.0, power * 5 / 60.0, max(soc - reserve_total, 0.0))
+        if soc - reserve_total > 0.02 and soc_total > reserve_total + 0.02:
+            print("ERROR: Fleet {} stopped discharging at {} kWh, {} kWh above its reserve".format(fleet, round(soc, 3), round(soc - reserve_total, 3)))
+            failed = True
+
+        # And a charge that starts empty must be able to fill it
+        soc = reserve_total
+        for _ in range(24 * 12):
+            percent = min(max(int(round(100.0 * soc / total)), 0), 100)
+            power = rate_total * charge.get(percent, 1.0)
+            soc += min(power * 5 / 60.0, total - soc)
+        if total - soc > 0.02:
+            print("ERROR: Fleet {} stopped charging at {} kWh of {}".format(fleet, round(soc, 3), total))
+            failed = True
+
+    return failed

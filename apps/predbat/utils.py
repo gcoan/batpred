@@ -3217,7 +3217,12 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
     charge_curve = {}
     discharge_curve = {}
     for pc in range(101):
-        target = cap_total * pc / 100.0
+        # The simulator looks a curve up at the SoC rounded to a whole percent, so entry pc stands for every SoC from pc - 0.5% to pc + 0.5%.
+        # Sampling exactly at pc would zero the bucket holding the reserve (or the full level) while up to half a percent of usable
+        # energy is still above (or below) it, and the fleet would stop short of the reserve. A step's rate is that at where it starts, so
+        # discharge is sampled at the top of the bucket and charge at the bottom, and the simulator's own reserve and capacity limits stop it
+        target = cap_total * min(pc + 0.5, 100.0) / 100.0
+        charge_target = cap_total * max(pc - 0.5, 0.0) / 100.0
 
         # Discharge: down from the starting state (today's, or after a charge), or up from it if the target is above
         if drain > 0 and target <= drifted_total:
@@ -3236,14 +3241,14 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
         discharge_curve[pc] = power / sum_discharge
 
         # Charge: up from today's state (after the earlier charge windows, for a later stage), or from an emptied fleet below it
-        if target >= charge_total:
+        if charge_target >= charge_total:
             room = [max(cap[i] - charge_from[i], 0.0) for i in members]
-            moved = _share_by_weight(target - charge_total, room, rate_charge)
+            moved = _share_by_weight(charge_target - charge_total, room, rate_charge)
             level = [charge_from[i] + moved[i] for i in members]
         else:
             empty = [min(reserve[i], charge_from[i]) for i in members]
             room = [max(cap[i] - empty[i], 0.0) for i in members]
-            moved = _share_by_weight(max(target - sum(empty), 0.0), room, rate_charge)
+            moved = _share_by_weight(max(charge_target - sum(empty), 0.0), room, rate_charge)
             level = [empty[i] + moved[i] for i in members]
         power = sum(rate_charge[i] * charge_taper.get(percent(level[i], cap[i]), 1.0) for i in members if level[i] < cap[i] - 1e-6)
         charge_curve[pc] = power / sum_charge
