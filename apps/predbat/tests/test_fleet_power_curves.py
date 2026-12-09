@@ -43,8 +43,9 @@ def test_fleet_power_curves(my_predbat):
     if discharge.get(50, 1.0) != 1.0 or discharge.get(10, 1.0) != 1.0:
         print("ERROR: Identical inverters should deliver the full rate above reserve, got {}".format(discharge))
         failed = True
-    if discharge.get(4, 1.0) != 0.0 or discharge.get(0, 1.0) != 0.0:
-        print("ERROR: Nothing should be delivered at reserve, got {}".format(discharge))
+    # Entry 4 stands for 3.5-4.5% and the reserve is 4%, so it is sampled at its top and carries a rate: only SoCs that round below the reserve deliver nothing
+    if discharge.get(3, 1.0) != 0.0 or discharge.get(0, 1.0) != 0.0 or discharge.get(4, 1.0) <= 0.0:
+        print("ERROR: Nothing should be delivered below reserve, and something just above it, got {}".format(discharge))
         failed = True
 
     # Different reserves: the inverter with the higher reserve drops out first and the fleet rate halves until the other reaches its own
@@ -312,7 +313,7 @@ def test_fleet_demand_sequence(my_predbat):
     # Three inverters at 8 kWh, the third supplying the house first and then the first two at 3:1
     inverters = [_inverter(8, 10, rate_kw=3.0), _inverter(8, 10, rate_kw=3.0), _inverter(8, 10, rate_kw=3.0)]
     sequence = [{"inverter_num": 2, "sequence": 0, "weight": 100}, {"inverter_num": 0, "sequence": 1, "weight": 75}, {"inverter_num": 1, "sequence": 1, "weight": 25}]
-    for drain, expected in ((0.0, "0-4% 0.0"), (6.0, "0-4% 0.0, 5-44% 0.67"), (10.0, "0-4% 0.0, 5-8% 0.33, 9-46% 0.67")):
+    for drain, expected in ((0.0, "0-3% 0.0"), (6.0, "0-3% 0.0, 4-43% 0.67"), (10.0, "0-3% 0.0, 4-7% 0.33, 8-46% 0.67")):
         _, discharge = derive_fleet_power_curves(inverters, 24, drain=drain, demand_sequence=sequence)
         if describe_fleet_fractions(discharge) != expected:
             print("ERROR: Draining {} kWh in sequence should give {} but got {}".format(drain, expected, describe_fleet_fractions(discharge)))
@@ -321,7 +322,7 @@ def test_fleet_demand_sequence(my_predbat):
     # so draining 16 kWh leaves inverter 1 supplying the other 0.8 kWh and holding 7.2 kWh, which is only one inverter's rate between 5% and 26%
     partial = [{"inverter_num": 2, "sequence": 0, "weight": 100}, {"inverter_num": 0, "sequence": 1, "weight": 75}]
     _, discharge = derive_fleet_power_curves(inverters, 24, drain=16.0, demand_sequence=partial)
-    if describe_fleet_fractions(discharge) != "0-4% 0.0, 5-26% 0.33":
+    if describe_fleet_fractions(discharge) != "0-3% 0.0, 4-26% 0.33":
         print("ERROR: An inverter missing from the sequence should be drained last, got {}".format(describe_fleet_fractions(discharge)))
         failed = True
     # Draining more than the listed inverters hold takes the rest from the unlisted one, as listing it would
@@ -344,13 +345,13 @@ def test_fleet_demand_sequence(my_predbat):
         failed = True
     _, without = derive_fleet_power_curves(inverters, 24, drain=6.0)
     _, none_listed = derive_fleet_power_curves(inverters, 24, drain=6.0, demand_sequence=[])
-    if without != none_listed or describe_fleet_fractions(without) != "0-4% 0.0":
+    if without != none_listed or describe_fleet_fractions(without) != "0-3% 0.0":
         print("ERROR: Without a demand sequence the fleet should be left where it is: {}".format(describe_fleet_fractions(without)))
         failed = True
 
     # A charge window a long way off starts from a fleet that has run down; one that is open or close starts from the state now
     inverters = [_inverter(5, 10, rate_kw=3.0), _inverter(5, 10, rate_kw=3.0), _inverter(8, 10, rate_kw=3.0)]
-    for args, expected in (({}, "80-99% 0.67, 100% 0.0"), ({"charge_soon": False}, "100% 0.0"), ({"charge_minutes": 120}, "100% 0.0")):
+    for args, expected in (({}, "81-100% 0.67"), ({"charge_soon": False}, "no limit"), ({"charge_minutes": 120}, "no limit")):
         charge, _ = derive_fleet_power_curves(inverters, 18, **args)
         if describe_fleet_fractions(charge) != expected:
             print("ERROR: Charge curve for {} should be {} but got {}".format(args, expected, describe_fleet_fractions(charge)))
