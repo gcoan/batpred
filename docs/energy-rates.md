@@ -241,7 +241,7 @@ Octopus rewards a Power Down session on the *change* in your net energy use (imp
 the average over the last 10 weekdays for a weekday session, or the last 4 weekend days for a weekend or bank holiday session
 (see the [Octopus Saving Sessions FAQ](https://octopus.energy/blog/saving-sessions-faqs/#down)).
 
-Predbat cannot know that baseline, so it values every kWh exported (or import avoided) during the session at the full reward rate, as if your typical use at that time were zero.
+Predbat estimates that baseline (see [Predbat's saving session baseline](#predbats-saving-session-baseline) below), but unless you turn on **switch.predbat_octopus_saving_session_baseline** it still values every kWh exported (or import avoided) during the session at the full reward rate, as if your typical use at that time were zero.
 If your battery normally covers your evening peak, or Predbat normally exports at that time, your baseline is already low and the reward you actually receive can be much
 smaller than the plan assumes. Predbat may then hold the battery charged for hours before the session, importing at your normal rate meanwhile, for income that does not arrive.
 
@@ -255,7 +255,7 @@ If that matches your experience, you can reduce or remove the session's influenc
 
 To work out the real reward, Predbat keeps its own record of your half-hourly net import (import minus export), worked out from your **import_today** and **export_today**
 history, for the last 60 days (about 30 KB). It works the same whether you use the Octopus Energy integration or Predbat's direct Octopus connection.
-From this it calculates each upcoming session's baseline the way Octopus does (NESO's P376 method):
+From this it calculates each upcoming session's baseline following NESO's published rules for the Demand Flexibility Service (the P376 method), which Octopus's Power Down sessions are part of:
 
 - **Weekday sessions:** the average of the same half hour on the 10 most recent eligible weekdays (or all of them if only 5-9 are available).
 - **Weekend and bank holiday sessions:** the 4 most recent eligible weekend or bank holiday days, averaging the middle two.
@@ -275,6 +275,29 @@ unknown.
 
 The baseline is built from your own import and export sensors (as configured for Predbat), not Octopus's meter readings, so it is only as accurate as those sensors.
 
+Treat the baseline, and the reward worked out from it, as an estimate: it will rarely match Octopus's award exactly.
+
+The main reason is which days count as event days. Predbat leaves out the days you had a saving session, but Octopus appears to leave out every
+working day on which it bid into a Demand Flexibility Service event in your DFS zone, whether or not that bid was accepted and whether or not you
+were offered a session that day. With saving sessions on most weekdays across the country, that can push Octopus back to a small set of older days,
+so its baseline can stay much the same for weeks while Predbat's follows your more recent days. NESO publishes every supplier's DFS bids, by zone,
+on its [data portal](https://www.neso.energy/data-portal/demand-flexibility), and in testing, leaving out Octopus's bid days as well brought
+Predbat's estimate much closer to Octopus's awards. Even then it was not exact.
+
+Predbat does not use the NESO data, because the gain is small next to the extra complexity (another data source, and each user's DFS zone, which
+is not the same as their Octopus or DNO region). Over 11 sessions in one test household between November and December 2026, which Octopus paid
+£2.12 for in total:
+
+| How the reward was estimated | Average difference from Octopus's award, per session | Total difference, 11 sessions |
+| ---------------------------- | ---------------------------------------------------- | ----------------------------- |
+| No baseline (every exported kWh credited, as before) | 5.4 kWh, 77p | £8.49 |
+| Predbat's baseline | 0.7 kWh, 10p | £1.13 |
+| Predbat's baseline, also leaving out Octopus's DFS bid days | 0.16 kWh, 2p | £0.21 |
+
+The largest single difference with Predbat's baseline was 30p, on a session paying 29p/kWh. The planner still decides when to export at the full
+session rate, so these differences mainly show in the figures Predbat publishes (the plan's session rates, costs and `cost_today`) and, at the
+margin, in the check on whether to plan with the session priced in.
+
 Once a plan has been made, each session in `sessions` also shows how the plan would do against its baseline: the plan's net import per half hour
 (`predicted_net_kwh`), whether each half hour beats the baseline (`beats_baseline`), the `expected_reward_pence` and `expected_octopoints`, what Predbat's plan
 currently credits the session with (`plan_assumed_pence`: the session rate on every kWh exported, with no baseline) and the difference (`correction_pence`).
@@ -288,7 +311,8 @@ be cheaper - for example when the baseline is a large export that the battery ca
 
 - A switch between the two needs to save at least **input_number.predbat_metric_min_improvement_plan** (default 2p), the same margin any new plan must beat the old one by, so the plan doesn't flip back and forth.
 - It also only switches when the two plans predict a different net import in the session's half hours (by more than 0.05 kWh in at least one). If both plans do the same thing during the session, any difference in cost comes from the rest of the plan, which Predbat's optimiser can settle slightly differently each time it plans, so there is nothing to gain by switching.
-- The second plan is made at most every 30 minutes, or when the joined sessions change, so the extra planning time is small.
+- The second plan is made at most every 30 minutes, or when the joined sessions change, so the extra planning time is small. Every 30 minutes keeps the comparison close to the plan in force; comparing less often would mean weighing the session against an older plan, which is less meaningful.
+- With debug mode (`switch.predbat_debug_enable`) on, Predbat uses its much slower Python planner and writes far more to the log, so each plan, and the second plan for the comparison, takes many times longer: several minutes each on a Raspberry Pi. The comparison still runs in debug mode, so its working shows in the log, but only turn debug mode on when you need that level of detail.
 - If any joined session in the plan has no baseline yet, the plan prices the sessions in as usual.
 - `plan_with_session` on **predbat.saving_session_baseline** shows which plan is in use (empty when no comparison applies, such as with no joined session in the plan), and `plan_comparison` shows the last comparison: the true cost and expected
   reward of each plan, in pence, whether they predict the same net import in the session (`same_session_net`), and when it was made.
