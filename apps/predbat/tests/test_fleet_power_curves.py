@@ -14,7 +14,7 @@ from const import PREDICT_STEP, PV_SCENARIO_NOMINAL
 from prediction import Prediction
 from tests.test_infra import reset_inverter, reset_rates
 from tests.test_kernel_parity import dual_run, kernel_available, make_step_data, restore_scenario_state, snapshot_scenario_state
-from utils import _share_by_weight, derive_fleet_power_curves, describe_fleet_fractions, fleet_charge_opens_in, fleet_charge_windows_ahead, fleet_curves_cached, parse_demand_sequence
+from utils import share_by_weight, derive_fleet_power_curves, describe_fleet_fractions, fleet_charge_opens_in, fleet_charge_windows_ahead, fleet_curves_cached, fleet_limited_rate_curve, parse_demand_sequence
 
 
 def _inverter(soc, cap, reserve_percent=4, rate_kw=2.6):
@@ -24,12 +24,52 @@ def _inverter(soc, cap, reserve_percent=4, rate_kw=2.6):
     return {"soc_kw": soc, "soc_max": cap, "reserve": cap * reserve_percent / 100.0, "battery_rate_max_charge": rate_kw / 60.0, "battery_rate_max_discharge": rate_kw / 60.0}
 
 
+def check_fleet_cache_taper():
+    """
+    The curve cache must tell one taper from another by its contents, not its identity: the same dictionary holding a different taper gets its own curves,
+    and an equal taper in a new dictionary is a hit
+    """
+    failed = False
+    inverters = [_inverter(9.0, 10.0), _inverter(3.0, 10.0)]
+    cache = {}
+    taper = {pc: 0.25 for pc in range(101)}
+    slow = fleet_curves_cached(cache, inverters, 12.0, charge_minutes=200, battery_charge_curve=taper)
+    taper.update({pc: 1.0 for pc in range(101)})
+    fast = fleet_curves_cached(cache, inverters, 12.0, charge_minutes=200, battery_charge_curve=taper)
+    if slow == fast or len(cache) != 2:
+        print("ERROR: A different taper in the same dictionary should get its own curves, got {} entries".format(len(cache)))
+        failed = True
+    if fleet_curves_cached(cache, inverters, 12.0, charge_minutes=200, battery_charge_curve={pc: 1.0 for pc in range(101)}) is not fast:
+        print("ERROR: An equal taper in a new dictionary should be a cache hit")
+        failed = True
+    return failed
+
+
+def check_fleet_limited_rate_curve():
+    """
+    A fleet that can deliver the rated rate must leave a rate curve alone, including a learned grid that sits above the rated rate, and a lower fraction must
+    only ever lower an entry (a curve already under the fleet's limit keeps its own taper)
+    """
+    failed = False
+    rated = 1.0
+    curve = tuple([1.2 * rated] * 50 + [0.4 * rated] * 51) + (rated, 9.0)
+    if fleet_limited_rate_curve(curve, {}) != curve:
+        print("ERROR: A fleet that can deliver the full rate should leave a curve above the rated rate unchanged")
+        failed = True
+    limited = fleet_limited_rate_curve(curve, {10: 0.5, 60: 0.5, 70: 1.0})
+    if limited[10] != 0.5 * rated or limited[0] != 1.2 * rated or limited[60] != 0.4 * rated or limited[70] != 0.4 * rated or limited[101:] != curve[101:]:
+        print("ERROR: Unexpected limited curve {} {} {} {} {}".format(limited[0], limited[10], limited[60], limited[70], limited[101:]))
+        failed = True
+    return failed
+
+
 def test_fleet_power_curves(my_predbat):
     """
     Test the derived multi-inverter power curves: single inverter bypass, depleted inverters dropping out, full inverters
     dropping out, held inverters, the per-battery taper and the sparse output
     """
-    failed = False
+    failed = check_fleet_limited_rate_curve()
+    failed |= check_fleet_cache_taper()
 
     # One inverter, nothing to derive
     charge, discharge = derive_fleet_power_curves([_inverter(5.0, 10.0)], 5.0)
@@ -245,7 +285,7 @@ def test_fleet_power_curves_log(my_predbat):
         failed = True
 
     messages = []
-    saved = (my_predbat.log, getattr(my_predbat, "prediction", None), my_predbat.inverters, getattr(my_predbat, "fleet_power_curves_enable", False), getattr(my_predbat, "fleet_power_curves_logged", False))
+    saved = (my_predbat.log, getattr(my_predbat, "prediction", None), my_predbat.inverters, getattr(my_predbat, "fleet_power_curves_enable", False), getattr(my_predbat, "fleet_power_curves_logged", False), my_predbat.fleet_power_curves_unused_logged)
     my_predbat.log = lambda text: messages.append(text)
     my_predbat.inverters = [SimpleNamespace(), SimpleNamespace()]
 
@@ -282,12 +322,14 @@ def test_fleet_power_curves_log(my_predbat):
 
     del messages[:]
     my_predbat.prediction = SimpleNamespace(fleet_charge_fractions=None, fleet_discharge_fractions=None)
-    my_predbat.log_fleet_power_curves()
+    my_predbat.fleet_power_curves_unused_logged = False
+    for _ in range(3):
+        my_predbat.log_fleet_power_curves()
     if len(messages) != 1 or "not in use" not in messages[0]:
-        print("ERROR: Expected a not in use notice, got {}".format(messages))
+        print("ERROR: Expected a not in use notice once, not every plan run, got {}".format(messages))
         failed = True
 
-    my_predbat.log, my_predbat.prediction, my_predbat.inverters, my_predbat.fleet_power_curves_enable, my_predbat.fleet_power_curves_logged = saved
+    my_predbat.log, my_predbat.prediction, my_predbat.inverters, my_predbat.fleet_power_curves_enable, my_predbat.fleet_power_curves_logged, my_predbat.fleet_power_curves_unused_logged = saved
     return failed
 
 
@@ -339,8 +381,8 @@ def test_fleet_demand_sequence(my_predbat):
     if describe_fleet_fractions(shared) != describe_fleet_fractions(in_turn):
         print("ERROR: A share the first inverter could not give should pass to the second, got {} against {} in turn".format(describe_fleet_fractions(shared), describe_fleet_fractions(in_turn)))
         failed = True
-    moves = _share_by_weight(3.0, [0.6, 3.6], [50.0, 50.0])
-    if [round(move, 6) for move in moves] != [0.6, 2.4] or [round(move, 6) for move in _share_by_weight(1.0, [0.6, 3.6], [50.0, 50.0])] != [0.5, 0.5] or _share_by_weight(5.0, [0.6, 0.0], [50.0, 50.0]) != [0.6, 0.0]:
+    moves = share_by_weight(3.0, [0.6, 3.6], [50.0, 50.0])
+    if [round(move, 6) for move in moves] != [0.6, 2.4] or [round(move, 6) for move in share_by_weight(1.0, [0.6, 3.6], [50.0, 50.0])] != [0.5, 0.5] or share_by_weight(5.0, [0.6, 0.0], [50.0, 50.0]) != [0.6, 0.0]:
         print("ERROR: The drain should be shared by weight, passing on what an inverter cannot give and stopping when there is no room")
         failed = True
     _, without = derive_fleet_power_curves(inverters, 24, drain=6.0)
@@ -394,6 +436,48 @@ def test_fleet_demand_sequence(my_predbat):
     if stats != [1, 2]:
         print("ERROR: Expected 1 reused and 2 built curves, got {}".format(stats))
         failed = True
+    return failed
+
+
+def test_fleet_static_cache(my_predbat):
+    """
+    A kernel context's shared static cache must not be used when the fleet's discharge curves depend on the load: with a demand sequence set the house drain
+    before a far-off export comes from the load forecast, so marginal cost cells that differ in load would otherwise reuse the first cell's curves
+    """
+    available, required_failure = kernel_available()
+    if not available:
+        return required_failure
+    state = snapshot_scenario_state(my_predbat)
+    saved = (my_predbat.inverters, getattr(my_predbat, "fleet_power_curves_enable", False), getattr(my_predbat, "fleet_demand_sequence", []), my_predbat.prediction_kernel_enable)
+    saved_windows = (getattr(my_predbat, "charge_window_best", None), getattr(my_predbat, "export_window_best", None))
+    failed = required_failure
+    try:
+        reset_inverter(my_predbat)
+        reset_rates(my_predbat, 10.0, 5.0)
+        rate = 2.6 / 60.0
+        my_predbat.soc_max = 20.0
+        my_predbat.soc_kw = 10.4
+        my_predbat.inverters = [
+            SimpleNamespace(soc_kw=10.0, soc_max=10.0, reserve=0.4, battery_rate_max_charge=rate, battery_rate_max_discharge=rate),
+            SimpleNamespace(soc_kw=0.4, soc_max=10.0, reserve=0.4, battery_rate_max_charge=rate, battery_rate_max_discharge=rate),
+        ]
+        now = my_predbat.minutes_now
+        my_predbat.charge_window_best = [{"start": now + 60, "end": now + 300, "average": 10.0}]
+        my_predbat.export_window_best = [{"start": now + 600, "end": now + 720, "average": 20.0}]
+        pv_step, pv10_step, load_step, load10_step = make_step_data(my_predbat, pv_kw=0.0, load_kw=0.3)
+        my_predbat.fleet_power_curves_enable = True
+        my_predbat.prediction_kernel_enable = True
+        for sequence, expect_shared in (([{"inverter_num": 1, "sequence": 0, "weight": 100.0}, {"inverter_num": 0, "sequence": 1, "weight": 100.0}], False), ([], True)):
+            my_predbat.fleet_demand_sequence = sequence
+            shared = {}
+            Prediction(my_predbat, pv_step, pv10_step, load_step, load10_step, kernel_static_cache=shared)
+            if bool(shared) != expect_shared:
+                print("ERROR: With demand sequence {} the static cache should {}be used, got {}".format(sequence, "" if expect_shared else "not ", "used" if shared else "unused"))
+                failed = True
+    finally:
+        restore_scenario_state(my_predbat, state)
+        my_predbat.charge_window_best, my_predbat.export_window_best = saved_windows
+        my_predbat.inverters, my_predbat.fleet_power_curves_enable, my_predbat.fleet_demand_sequence, my_predbat.prediction_kernel_enable = saved
     return failed
 
 

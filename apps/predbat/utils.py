@@ -1823,6 +1823,7 @@ def minute_data(
     debug=False,
     can_modify_history=False,
     pad=True,
+    spread_held=True,
 ):
     """
     Turns data from HA into a hash of data indexed by minute with the data being the value
@@ -1831,6 +1832,11 @@ def minute_data(
     Backwards history is filled minute by minute between records. With pad (the default) the minutes of the window older
     than the oldest record are filled too, with that record's value; pad=False leaves them out, so the result only covers
     the history that exists.
+
+    For an incrementing counter (clean_increment, backwards) a rise after a run of repeated readings is spread back to
+    when the value last changed, as a counter that only steps in whole units collects the energy over the whole run.
+    spread_held=False keeps a repeated reading as a measurement that nothing was added, for history whose records
+    themselves say what was measured.
     """
     if accumulate is None:
         accumulate = []
@@ -1839,6 +1845,8 @@ def minute_data(
     io_adjusted = {}
     newest_state = 0
     newest_age = 999999
+    # Start of the current run of equal readings, so a held counter's rise is measured from its last change
+    run_start_time = None
 
     # Bounds on the data we store
     minute_min = -days * 24 * 60
@@ -2013,7 +2021,11 @@ def minute_data(
                     mdata[minute] = state
             else:
                 if smoothing:
-                    near_midnight = (last_updated_time.time() < time(0, 6)) or (last_updated_time.time() > time(23, 58))
+                    near_midnight = False
+                    if clean_increment and state < last_state and last_state - state < 1:
+                        # A daily counter resets at local midnight (now's time zone), though some reset on UTC midnight,
+                        # and Home Assistant stamps the record in UTC: near midnight on either clock counts
+                        near_midnight = any(clock.time() < time(0, 6) or clock.time() > time(23, 58) for clock in (last_updated_time, last_updated_time.astimezone(now.tzinfo)))
                     if clean_increment and state < last_state and (near_midnight or (last_state - state >= 1)):
                         # If there is a large drop in the data or we are near midnight where the sensor resets to zero,
                         # then smooth out the drop.
@@ -2027,6 +2039,16 @@ def minute_data(
                         # Otherwise linearly interpolate between the two points, ignoring small dips in the data
                         if clean_increment and state < last_state:
                             state = last_state
+
+                        # A counter only steps when its reading crosses a unit, and a source that republishes the held
+                        # value (or a cache refresh that keeps a boundary sample) repeats it until then. The energy in a
+                        # step came in over the whole time the value was held, so spread the rise back to the last change,
+                        # as for a recorder that keeps changes only.
+                        sample_minutes_to = minutes_to
+                        if spread_held and clean_increment and backwards and state > last_state and run_start_time and run_start_time < prev_last_updated_time:
+                            minutes_delta = (last_updated_time - run_start_time).total_seconds() / 60.0
+                            minutes_to = int((now - run_start_time).total_seconds() / 60)
+
                         diff = (state - last_state) / minutes_delta
 
                         if debug:
@@ -2037,6 +2059,8 @@ def minute_data(
                             if debug:
                                 print(f"    Increment larger than max {max_increment}, setting diff to 0.")
                             diff = 0
+                            # Leave the rejected step at the sample it came in, not at the start of the held run
+                            minutes_to = sample_minutes_to
 
                         index = 0
                         while minute < minutes_to:
@@ -2077,7 +2101,9 @@ def minute_data(
                 if minutes >= minute_min and minutes <= minute_max:
                     mdata[minutes] = state
 
-        # Store previous time & state
+        # Store previous time & state, and when the value last changed
+        if run_start_time is None or state != last_state:
+            run_start_time = last_updated_time
         if to_time and not backwards:
             prev_last_updated_time = to_time
         else:
@@ -2954,9 +2980,11 @@ def remove_intersecting_windows(charge_limit_best, charge_window_best, export_li
     return new_limit_best, new_window_best
 
 
-def _share_by_weight(total, room, weights):
+def share_by_weight(total, room, weights):
     """
-    Share total across members in proportion to their weights, giving what a member has no room for to the others
+    Share total across members in proportion to their weights, giving what a member has no room for to the others.
+    A member with no room or no weight takes nothing. Used by execute.split_change_by_rate() to level the fleet and by derive_fleet_power_curves()
+    to model how the executor does it.
     """
     out = [0.0] * len(room)
     open_members = [i for i in range(len(room)) if room[i] > 1e-12 and weights[i] > 0]
@@ -3109,8 +3137,8 @@ def fleet_curves_cached(cache, inverters, soc_total, stats=None, **kwargs):
         kwargs.get("charge_soon", True),
         round(kwargs.get("drain", 0.0), 4),
         sequence,
-        id(kwargs.get("battery_charge_curve")),
-        id(kwargs.get("battery_discharge_curve")),
+        tuple(sorted((kwargs.get("battery_charge_curve") or {}).items())),
+        tuple(sorted((kwargs.get("battery_discharge_curve") or {}).items())),
     )
     if key not in cache:
         if len(cache) > 256:
@@ -3206,11 +3234,11 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
             for entry in listed:
                 if entry["sequence"] == level:
                     weights[entry["inverter_num"]] = max(float(entry.get("weight", 100)), 0.0)
-            moved = _share_by_weight(left, [max(drifted[i] - reserve[i], 0.0) if weights[i] > 0 else 0.0 for i in members], weights)
+            moved = share_by_weight(left, [max(drifted[i] - reserve[i], 0.0) if weights[i] > 0 else 0.0 for i in members], weights)
             drifted = [drifted[i] - moved[i] for i in members]
             left -= sum(moved)
         if left > 1e-9:
-            moved = _share_by_weight(left, [max(drifted[i] - reserve[i], 0.0) for i in members], rate_discharge)
+            moved = share_by_weight(left, [max(drifted[i] - reserve[i], 0.0) for i in members], rate_discharge)
             drifted = [drifted[i] - moved[i] for i in members]
     drifted_total = sum(drifted)
 
@@ -3227,15 +3255,15 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
         # Discharge: down from the starting state (today's, or after a charge), or up from it if the target is above
         if drain > 0 and target <= drifted_total:
             room = [max(drifted[i] - reserve[i], 0.0) for i in members]
-            moved = _share_by_weight(drifted_total - target, room, rate_discharge)
+            moved = share_by_weight(drifted_total - target, room, rate_discharge)
             level = [drifted[i] - moved[i] for i in members]
         elif target <= start_total:
             room = [max(start[i] - reserve[i], 0.0) for i in members]
-            moved = _share_by_weight(start_total - target, room, rate_discharge)
+            moved = share_by_weight(start_total - target, room, rate_discharge)
             level = [start[i] - moved[i] for i in members]
         else:
             room = [max(cap[i] - start[i], 0.0) for i in members]
-            moved = _share_by_weight(target - start_total, room, rate_charge)
+            moved = share_by_weight(target - start_total, room, rate_charge)
             level = [start[i] + moved[i] for i in members]
         power = sum(rate_discharge[i] * discharge_taper.get(percent(level[i], cap[i]), 1.0) for i in members if rate_discharge[i] > 0 and level[i] > reserve[i] + 1e-6)
         discharge_curve[pc] = power / sum_discharge
@@ -3243,12 +3271,12 @@ def derive_fleet_power_curves(inverters, soc_total, battery_charge_curve=None, b
         # Charge: up from today's state (after the earlier charge windows, for a later stage), or from an emptied fleet below it
         if charge_target >= charge_total:
             room = [max(cap[i] - charge_from[i], 0.0) for i in members]
-            moved = _share_by_weight(charge_target - charge_total, room, rate_charge)
+            moved = share_by_weight(charge_target - charge_total, room, rate_charge)
             level = [charge_from[i] + moved[i] for i in members]
         else:
             empty = [min(reserve[i], charge_from[i]) for i in members]
             room = [max(cap[i] - empty[i], 0.0) for i in members]
-            moved = _share_by_weight(max(charge_target - sum(empty), 0.0), room, rate_charge)
+            moved = share_by_weight(max(charge_target - sum(empty), 0.0), room, rate_charge)
             level = [empty[i] + moved[i] for i in members]
         power = sum(rate_charge[i] * charge_taper.get(percent(level[i], cap[i]), 1.0) for i in members if level[i] < cap[i] - 1e-6)
         charge_curve[pc] = power / sum_charge
@@ -3288,7 +3316,8 @@ def fleet_limited_rate_curve(rate_curve, fractions):
     rate grid has learned about the battery is kept where it is already the lower.
     """
     rated = rate_curve[101]
-    limited = tuple(min(rate_curve[percent], fractions.get(percent, 1.0) * rated) for percent in range(101))
+    # A fraction of 1 (the fleet can deliver the rated rate) leaves the entry alone, as the grid may legitimately sit above the rated rate
+    limited = tuple(rate_curve[percent] if fractions.get(percent, 1.0) >= 1.0 else min(rate_curve[percent], fractions[percent] * rated) for percent in range(101))
     return limited + tuple(rate_curve[101:])
 
 
@@ -4019,7 +4048,7 @@ def balance_inverters(intent, snapshot, balance_charge, balance_discharge, balan
     # one inverter discharging looks like less load to another, the PV wiring is not declared, and
     # an AC-coupled unit has no PV of its own. The fleet totals can, and they are trustworthy.
     #
-    # Predbat's grid convention is +ve EXPORT, -ve import (apps-yaml.md, grid_power_invert), and
+    # Predbat's grid convention is +ve EXPORT, -ve import (apps-yaml-inverter.md, grid_power_invert), and
     # battery_power is +ve discharging, so conservation at the house gives:
     #
     #     PV + battery = load + grid  =>  load  = total_pv + total_battery_power - total_grid

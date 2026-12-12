@@ -201,16 +201,21 @@ class Prediction(PredictionBatch):
             self.fleet_charge_fractions, self.fleet_discharge_fractions = (None, None)
             self.fleet_soon_minutes = 0
             self.fleet_stage_info = []
+            self.fleet_stage_ends = []
+            self.fleet_charge_stages = []
+            self.fleet_discharge_stages = []
             self.fleet_cache_stats = [0, 0]
             self.fleet_build_seconds = 0.0
-            if getattr(base, "fleet_power_curves_enable", False):
+            self.fleet_demand_load_dependent = False
+            if base.fleet_power_curves_enable:
                 fleet_start = time.perf_counter()
-                inverters = getattr(base, "inverters", [])
-                stages = fleet_charge_windows_ahead(getattr(base, "charge_window_best", None), base.minutes_now)
-                charge_windows = getattr(base, "charge_window_best", None)
-                self.fleet_soon_minutes = getattr(base, "fleet_soon_intervals", FLEET_CHARGE_SOON_INTERVALS) * base.plan_interval_minutes
-                demand_sequence = list(getattr(base, "fleet_demand_sequence", None) or [])
-                export_windows = getattr(base, "export_window_best", None)
+                inverters = base.inverters
+                stages = fleet_charge_windows_ahead(base.charge_window_best, base.minutes_now)
+                charge_windows = base.charge_window_best
+                self.fleet_soon_minutes = FLEET_CHARGE_SOON_INTERVALS * base.plan_interval_minutes
+                demand_sequence = list(base.fleet_demand_sequence)
+                self.fleet_demand_load_dependent = bool(demand_sequence)
+                export_windows = base.export_window_best
 
                 def fleet_drain(offset):
                     """
@@ -279,7 +284,10 @@ class Prediction(PredictionBatch):
             self.prediction_kernel_enable = getattr(base, "prediction_kernel_enable", False)
             self.kernel_handle = 0
             if self.prediction_kernel_enable:
-                self.kernel_handle = create_kernel_context(self, static_cache=kernel_static_cache)
+                # The fleet's discharge curves allow for the house load running the fleet down before a far-off export, so with a demand
+                # sequence set they differ between contexts that differ in their load, which is what a shared static cache must not do
+                shared_cache = None if self.fleet_demand_load_dependent else kernel_static_cache
+                self.kernel_handle = create_kernel_context(self, static_cache=shared_cache)
 
         # Outside the `if base:` block on purpose: a Prediction built without a base is still a valid
         # object and its first enqueue_prediction would otherwise raise AttributeError
@@ -623,7 +631,7 @@ class Prediction(PredictionBatch):
         """
         How many of the fleet's long charge windows have ended by this minute (from now), 0 if none or no fleet curves
         """
-        return sum(1 for end in getattr(self, "fleet_stage_ends", None) or () if minute >= end)
+        return sum(1 for end in self.fleet_stage_ends if minute >= end)
 
     def rate_curves(self, temperature, minute=0):
         """
@@ -641,7 +649,7 @@ class Prediction(PredictionBatch):
                 rate_grid_curve(self.battery_charge_rate_grid, temperature, rated=self.battery_rate_max_charge),
                 rate_grid_curve(self.battery_discharge_rate_grid, temperature, rated=self.battery_rate_max_discharge),
             )
-            if getattr(self, "fleet_charge_fractions", None) is not None:
+            if self.fleet_charge_fractions is not None:
                 discharge_fractions = self.fleet_discharge_stages[stage - 1] if stage else self.fleet_discharge_fractions
                 charge_fractions = self.fleet_charge_stages[stage - 1] if stage else self.fleet_charge_fractions
                 curves = (fleet_limited_rate_curve(curves[0], charge_fractions), fleet_limited_rate_curve(curves[1], discharge_fractions))
@@ -880,6 +888,7 @@ class Prediction(PredictionBatch):
         curve_temperature = None
         curve_stage = 0
         fleet_stage = self.fleet_stage
+        fleet_stage_ends = self.fleet_stage_ends
         charge_rate_curve = discharge_rate_curve = charge_rate_lookup = discharge_rate_lookup = None
         calculate_export_on_pv = self.calculate_export_on_pv
 
@@ -951,7 +960,7 @@ class Prediction(PredictionBatch):
 
             # Project battery temperature
             battery_temperature = battery_temperature_prediction.get(minute, self.battery_temperature)
-            stage = fleet_stage(minute)
+            stage = fleet_stage(minute) if fleet_stage_ends else 0
             if battery_temperature != curve_temperature or stage != curve_stage:
                 # A forecast holds one temperature for hours, so the curves are only looked up when it changes (or the fleet's discharge does)
                 charge_rate_curve, discharge_rate_curve = rate_curves(battery_temperature, minute)
