@@ -77,7 +77,7 @@ from const import (
 from predbat_metrics import metrics
 from futurerate import FutureRate
 from axle import fetch_axle_sessions, load_axle_slot, fetch_axle_active
-from export_budget import EXPORT_BUDGET_OFF, EXPORT_BUDGET_PV_ORIGIN, EXPORT_BUDGET_MODE_NAMES, EXPORT_BUDGET_REPLAY_DAYS, parse_export_budget_mode, export_budget_replay, export_tax_refund_replay
+from export_budget import EXPORT_BUDGET_OFF, EXPORT_BUDGET_PV_ORIGIN, EXPORT_BUDGET_MODE_NAMES, EXPORT_BUDGET_REPLAY_DAYS, parse_export_budget_mode, export_budget_replay, export_tax_refund_replay, EXPORT_TAX_REFUND_SETTLEMENT_MINUTES
 
 import ast
 import math
@@ -2126,11 +2126,12 @@ class Fetch:
         soc_history = self.fetch_export_budget_soc_history()
         if not soc_history:
             self.log("Warn: Export tax refund has no battery SoC history - estimating the battery flow from pv/import/export/load")
-        seed, steps = export_tax_refund_replay(self.pv_today, self.export_today, self.import_today, self.load_minutes, self.soc_max, soc_history=soc_history)
+        settlement = self.export_tax_refund_settlement_minutes
+        seed, steps = export_tax_refund_replay(self.pv_today, self.export_today, self.import_today, self.load_minutes, self.soc_max, step=settlement, soc_history=soc_history)
         if seed is None:
             self.log("Warn: Export tax refund has no usable pv/export/import/load history - counting the stored energy as PV, so no refund on it")
         else:
-            self.log("Export tax refund: {:.1f}% of the stored energy is grid energy (replayed {} steps)".format(seed * 100.0, steps))
+            self.log("Export tax refund: {:.1f}% of the stored energy is grid energy (replayed {} steps of {} minutes)".format(seed * 100.0, steps, settlement))
         self.export_tax_refund_seed = seed
 
     def fetch_export_budget_soc_history(self):
@@ -5470,6 +5471,15 @@ class Fetch:
             self.log("Warn: metric_battery_export_tax_refund is ignored with export_budget_mode pv_origin, which never exports grid energy from the battery")
             refund = 0.0
         self.metric_battery_export_tax_refund = refund
+        settlement_arg = self.get_arg("export_tax_refund_settlement_minutes", EXPORT_TAX_REFUND_SETTLEMENT_MINUTES)
+        try:
+            settlement = int(settlement_arg)
+        except (TypeError, ValueError):
+            settlement = 0
+        if settlement < 5 or settlement > 60 or settlement % 5:
+            self.log("Warn: export_tax_refund_settlement_minutes {} must be a multiple of 5 from 5 to 60 - using {}".format(settlement_arg, EXPORT_TAX_REFUND_SETTLEMENT_MINUTES))
+            settlement = EXPORT_TAX_REFUND_SETTLEMENT_MINUTES
+        self.export_tax_refund_settlement_minutes = settlement
         self.calculate_inday_adjustment = self.get_arg("calculate_inday_adjustment")
         self.calculate_regions = True
         self.calculate_import_low_export = self.get_arg("calculate_import_low_export")

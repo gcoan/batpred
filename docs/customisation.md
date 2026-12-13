@@ -156,6 +156,9 @@ _NB: For clarity and to re-emphasise, the "virtual cost" will be applied to BOTH
 
 If you configure this number higher then more expensive plans will be selected which avoids charging and discharging your battery as much.
 
+**input_number.predbat_metric_battery_export_tax_refund** (_expert mode_) The energy tax refunded per kWh of grid energy that is stored in the battery
+and exported again (for example the Netherlands from 2027), 0 to turn it off. See [Export tax refund](energy-rates.md#export-tax-refund).
+
 Note that the cycle cost will not be included in the cost predictions that Predbat produces such as the Predbat HTML plan or Apex charts,
 it's just a cost taken into account by Predbat at the planning stage when the plan is calculated.<BR>
 _NB: Setting this to a non-zero value will increase your daily cost, but will reduce your home battery usage._

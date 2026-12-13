@@ -888,6 +888,7 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         self.export_budget_cap_kwh = 0.0
         self.export_budget_seed = None
         self.metric_battery_export_tax_refund = 0.0
+        self.export_tax_refund_settlement_minutes = 15
         self.export_tax_refund_seed = None
         self.export_budget_noncompliant_kwh = 0.0
         self.export_budget_replay_steps = 0
