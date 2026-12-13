@@ -875,3 +875,50 @@ replayed history the rule would not have allowed). Its `results` attribute holds
 best plan in the same format as `predbat.soc_kw_best`, so it can be charted next to the planned SoC.
 
 This is a planning aid, not legal advice. Check the rules that apply to you.
+
+## Export tax refund
+
+Some suppliers refund the energy tax on grid energy that is stored in the battery and later exported again -
+for example in the Netherlands from 2027, where net metering ends and every imported kWh pays energy tax.
+Predbat can credit that refund when it plans, so storing cheap grid energy for a later export is valued correctly.
+
+Turn on expert mode and set **input_number.predbat_metric_battery_export_tax_refund** to the refund per exported kWh,
+in your currency's minor unit (for example 10.65 for the 2027 Dutch energy tax including VAT). 0 (the default) turns it off.
+
+How Predbat counts it:
+
+- It tracks how much of the stored energy came from the grid and how much from PV. Only grid import into the battery during a
+  forced charge counts as grid, and only after PV has covered the house; charging from surplus PV never does.
+- When the battery exports, the grid part goes first; the house uses the PV part first. The refund is credited only on stored
+  grid energy that actually reaches the meter as export - not on conversion losses, and not on export a car takes.
+- Grid energy stays refundable until it is exported, across settlement periods and days.
+- Nothing is added to the value of grid energy still in the battery at the end of the plan.
+
+Each cycle Predbat replays up to the last 7 days of `pv_today`, `export_today`, `import_today`, `load_today` and the battery's
+`soc_percent` (or `soc_kw`) history to find how much of the energy in the battery now is grid energy. Every choice in the replay
+errs towards a smaller refund: energy already stored at the start of the history counts as PV, and SoC drops the house and the
+meter don't explain (losses, a BMS resync) come off the grid part first. Without usable history all stored energy counts as PV.
+The log shows the result each cycle: `Export tax refund: N% of the stored energy is grid energy`.
+
+The replay nets import and export over your supplier's settlement period, set in `apps.yaml`:
+
+```yaml
+  export_tax_refund_settlement_minutes: 15   # default 15; a multiple of 5 from 5 to 60
+```
+
+Match this to the period your supplier settles over - Dutch suppliers such as Zonneplan settle per quarter-hour, so 15. The
+choice changes the answer:
+
+- **Shorter than your supplier's period** (for example 5 minutes with a quarter-hour supplier): a SoC sensor that reports
+  whole percent moves in jumps (0.2 kWh on a 20 kWh battery) while the import meter counts up smoothly, so in the 5 minutes
+  a jump lands in, some grid charge is booked as PV and the refund is understated.
+- **Longer than your supplier's period** (30 or 60 minutes): flows within one period net off - a grid charge followed by the
+  house using the battery, or PV and import both feeding the house in the same period, collapse into one net movement - so the
+  grid share no longer matches what your supplier counts.
+
+The setting only changes how history is read; Predbat still plans in 5 minute steps.
+
+The refund cannot be combined with `export_budget_mode: pv_origin`, which never exports grid energy from the battery; Predbat
+ignores the refund with a warning if both are set. It works alongside `pv_equivalent`.
+
+This is a planning aid, not tax advice. Check how your supplier calculates the refund.

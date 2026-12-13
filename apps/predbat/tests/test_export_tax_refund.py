@@ -185,6 +185,24 @@ def test_replay():
     return failed
 
 
+def netting_history():
+    """Three 5-minute slices: 1 kWh grid charge, then the house uses 1 kWh from the battery, then 1 kWh PV charge"""
+    return cumulative([0.0, 0.0, 1.0]), cumulative([0.0, 0.0, 0.0]), cumulative([1.0, 0.0, 0.0]), cumulative([0.0, 1.0, 0.0])
+
+
+def test_settlement_netting():
+    """Flows inside one settlement period net off: the same history gives a different grid share at 5 and 15 minutes"""
+    failed = False
+    pv, export, imported, load = netting_history()
+    # 5 minutes: the house runs on the grid kWh (there is no PV part yet), then PV charges -> all PV
+    share, steps = export_tax_refund_replay(pv, export, imported, load, 10.0, step=5)
+    failed = check(failed, steps == 3 and close(share, 0.0), "5 minute settlement {} {}".format(share, steps))
+    # 15 minutes: one period with 1 kWh PV, 1 kWh import and 1 kWh load nets to PV covering the house and the import charging the battery -> all grid
+    share, steps = export_tax_refund_replay(pv, export, imported, load, 10.0, step=15)
+    failed = check(failed, steps == 1 and close(share, 1.0), "15 minute settlement {} {}".format(share, steps))
+    return failed
+
+
 def run_refund_case(my_predbat, case, refund, refund_seed, mode=0, overrides=None, save=None):
     """Run one export budget test case through the Python engine with the export tax refund, returns the result tuple (and the prediction when save is set)"""
     args = setup_budget_case(my_predbat, case)
@@ -241,7 +259,7 @@ def test_engine_refund(my_predbat):
 def test_config_and_seed(my_predbat):
     """The setting is read and checked, ignored with pv_origin, and the seed hook replays history only when it is on"""
     failed = False
-    saved_args = {key: my_predbat.args.get(key) for key in ("export_budget_mode",)}
+    saved_args = {key: my_predbat.args.get(key) for key in ("export_budget_mode", "export_tax_refund_settlement_minutes")}
     saved_value = my_predbat.config_index["metric_battery_export_tax_refund"].get("value")
     saved_expert_mode = my_predbat.config_index["expert_mode"].get("value")
     # The setting is gated on expert_mode, like metric_battery_cycle
@@ -252,6 +270,14 @@ def test_config_and_seed(my_predbat):
             my_predbat.expose_config("metric_battery_export_tax_refund", value, force_ha=True)
             my_predbat.fetch_config_options()
             failed = check(failed, close(my_predbat.metric_battery_export_tax_refund, expect), "config {} {} parsed as {}".format(mode, value, my_predbat.metric_battery_export_tax_refund))
+        # Settlement period: default 15, multiples of 5 from 5 to 60, anything else falls back to 15
+        my_predbat.args.pop("export_tax_refund_settlement_minutes", None)
+        my_predbat.fetch_config_options()
+        failed = check(failed, my_predbat.export_tax_refund_settlement_minutes == 15, "settlement default {}".format(my_predbat.export_tax_refund_settlement_minutes))
+        for value, expect in ((5, 5), (30, 30), (60, 60), (7, 15), (90, 15), (0, 15), ("abc", 15)):
+            my_predbat.args["export_tax_refund_settlement_minutes"] = value
+            my_predbat.fetch_config_options()
+            failed = check(failed, my_predbat.export_tax_refund_settlement_minutes == expect, "settlement {} parsed as {}".format(value, my_predbat.export_tax_refund_settlement_minutes))
         n = 4
         my_predbat.pv_today = cumulative([0.0] * n)
         my_predbat.export_today = cumulative([0.0] * n)
@@ -262,6 +288,12 @@ def test_config_and_seed(my_predbat):
         my_predbat.metric_battery_export_tax_refund = 10.65
         my_predbat.update_export_tax_refund_seed()
         failed = check(failed, my_predbat.export_tax_refund_seed is not None and close(my_predbat.export_tax_refund_seed, 1.0), "seed hook gave {}".format(my_predbat.export_tax_refund_seed))
+        # The seed replays at the configured settlement period
+        my_predbat.pv_today, my_predbat.export_today, my_predbat.import_today, my_predbat.load_minutes = netting_history()
+        for settlement, expect in ((5, 0.0), (15, 1.0)):
+            my_predbat.export_tax_refund_settlement_minutes = settlement
+            my_predbat.update_export_tax_refund_seed()
+            failed = check(failed, my_predbat.export_tax_refund_seed is not None and close(my_predbat.export_tax_refund_seed, expect), "seed hook at {} minutes gave {}".format(settlement, my_predbat.export_tax_refund_seed))
         my_predbat.metric_battery_export_tax_refund = 0.0
         my_predbat.update_export_tax_refund_seed()
         failed = check(failed, my_predbat.export_tax_refund_seed is None, "seed hook with the refund off left {}".format(my_predbat.export_tax_refund_seed))
@@ -289,6 +321,7 @@ def run_export_tax_refund_tests(my_predbat):
     failed |= test_house_share()
     failed |= test_charge_pv_frac()
     failed |= test_replay()
+    failed |= test_settlement_netting()
     from tests.test_kernel_parity import snapshot_scenario_state, restore_scenario_state
 
     state = snapshot_scenario_state(my_predbat)

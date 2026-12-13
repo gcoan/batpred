@@ -38,6 +38,8 @@ EXPORT_BUDGET_MODE_NAMES = {"off": EXPORT_BUDGET_OFF, "pv_origin": EXPORT_BUDGET
 EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST = 0
 EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST = 1
 EXPORT_BUDGET_REPLAY_DAYS = 7
+# Default period the supplier nets import and export over for the export tax refund (Zonneplan settles per quarter-hour)
+EXPORT_TAX_REFUND_SETTLEMENT_MINUTES = 15
 # A 5 minute meter delta above this (240 kW) is a counter glitch, not energy
 EXPORT_BUDGET_MAX_STEP_KWH = 20.0
 
@@ -62,6 +64,10 @@ def export_tax_refund_replay(pv_today, export_today, import_today, load_minutes,
     meter do not explain (losses, BMS resync) comes off the grid part first. With soc_history (stored kWh
     keyed by minutes ago) the flow is the measured SoC change; without it the flow is estimated as
     PV + import - export - load.
+
+    step is the supplier's settlement period (export_tax_refund_settlement_minutes): flows inside one step
+    net off, as the supplier's own metering nets them. A shorter step than the supplier's lets whole-percent
+    SoC jumps book grid charge as PV; a longer one nets off flows the supplier counts separately.
     """
     series = [pv_today, export_today, import_today, load_minutes]
     use_soc = bool(soc_history)
