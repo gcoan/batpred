@@ -128,6 +128,9 @@ inline bool pk_export_is_idle(int32_t mode) { return mode == PK_EXPORT_MODE_IDLE
 // Export energy budget - mirror of export_budget.py (export_budget_battery_export_allowed / export_budget_update)
 #define PK_EXPORT_BUDGET_PV_ORIGIN 1
 #define PK_EXPORT_BUDGET_PV_EQUIVALENT 2
+// Ledger draw order, mirror of export_budget.EXPORT_BUDGET_ORDER_*
+#define PK_EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST 0
+#define PK_EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST 1
 
 inline double pk_export_budget_house_from_battery(int32_t mode, double battery_out, double load, double pv)
 {
@@ -147,27 +150,42 @@ inline double pk_export_budget_allowed(int32_t mode, double bucket, double pv_pa
     return pv_left * stored_to_ac;
 }
 
-inline void pk_export_budget_update(int32_t mode, double &bucket, double &pv_part, double &grid_part, double soc_before, double soc_after, double charge_kwh, double pv_now, double house_frac, double export_kwh, double cap)
+// Mirror of export_budget.export_budget_draw: take stored energy out of the PV and grid parts in the given
+// order, returns the stored grid-part energy that left as export
+inline double pk_export_budget_draw(int32_t order, double &pv_part, double &grid_part, double removed_house, double removed_export)
 {
-    if (mode == PK_EXPORT_BUDGET_PV_EQUIVALENT) {
-        bucket = std::min(std::max(bucket + pv_now - export_kwh, 0.0), cap);
-        return;
+    if (order == PK_EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST) {
+        const double from_grid = std::min(grid_part, removed_export);
+        grid_part -= from_grid;
+        pv_part = std::max(pv_part - (removed_export - from_grid), 0.0);
+        const double from_pv = std::min(pv_part, removed_house);
+        pv_part -= from_pv;
+        grid_part = std::max(grid_part - (removed_house - from_pv), 0.0);
+        return from_grid;
     }
+    const double from_grid = std::min(grid_part, removed_house);
+    grid_part -= from_grid;
+    pv_part = std::max(pv_part - (removed_house - from_grid), 0.0);
+    const double from_pv = std::min(pv_part, removed_export);
+    pv_part -= from_pv;
+    const double export_from_grid = removed_export - from_pv;
+    grid_part = std::max(grid_part - export_from_grid, 0.0);
+    return export_from_grid;
+}
+
+// Mirror of export_budget.export_budget_ledger_step, returns export_from_grid (stored kWh)
+inline double pk_export_budget_ledger_step(int32_t order, double &pv_part, double &grid_part, double soc_before, double soc_after, double pv_frac, double house_frac, double cap)
+{
     const double delta = soc_after - soc_before;
+    double export_from_grid = 0.0;
     if (delta > 0) {
-        const double pv_frac = charge_kwh > 0 ? std::min(charge_kwh, pv_now) / charge_kwh : 0.0;
         pv_part += delta * pv_frac;
         grid_part += delta * (1.0 - pv_frac);
     } else if (delta < 0) {
         const double removed = -delta;
         const double removed_house = removed * house_frac;
         const double removed_export = removed - removed_house;
-        const double from_grid = std::min(grid_part, removed_house);
-        grid_part -= from_grid;
-        pv_part = std::max(pv_part - (removed_house - from_grid), 0.0);
-        const double from_pv = std::min(pv_part, removed_export);
-        pv_part -= from_pv;
-        grid_part = std::max(grid_part - (removed_export - from_pv), 0.0);
+        export_from_grid = pk_export_budget_draw(order, pv_part, grid_part, removed_house, removed_export);
     }
     const double total = pv_part + grid_part;
     if (total > 0) {
@@ -182,6 +200,26 @@ inline void pk_export_budget_update(int32_t mode, double &bucket, double &pv_par
         grid_part += pv_part - cap;
         pv_part = cap;
     }
+    return export_from_grid;
+}
+
+inline void pk_export_budget_update(int32_t mode, double &bucket, double &pv_part, double &grid_part, double soc_before, double soc_after, double charge_kwh, double pv_now, double house_frac, double export_kwh, double cap)
+{
+    if (mode == PK_EXPORT_BUDGET_PV_EQUIVALENT) {
+        bucket = std::min(std::max(bucket + pv_now - export_kwh, 0.0), cap);
+        return;
+    }
+    const double pv_frac = charge_kwh > 0 ? std::min(charge_kwh, pv_now) / charge_kwh : 0.0;
+    pk_export_budget_ledger_step(PK_EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST, pv_part, grid_part, soc_before, soc_after, pv_frac, house_frac, cap);
+}
+
+// Mirror of export_budget.export_budget_house_share
+inline double pk_export_budget_house_share(int32_t order, double battery_out, double load, double pv)
+{
+    if (order == PK_EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST) {
+        return pk_export_budget_house_from_battery(PK_EXPORT_BUDGET_PV_ORIGIN, battery_out, load, pv);
+    }
+    return std::min(battery_out, std::max(load - pv, 0.0));
 }
 inline bool pk_export_is_freeze(int32_t mode) { return mode == PK_EXPORT_MODE_FREEZE; }
 

@@ -18,6 +18,10 @@ Limits battery-to-grid export to energy derived from the household's own PV:
 - pv_equivalent: a bucket filled by PV production and drained by all export, capped (default the
   battery size); battery export is allowed while the bucket has energy.
 
+The PV / grid ledger behind pv_origin (export_budget_ledger_step) takes a draw order, so the same
+ledger can also track grid energy that is stored and exported again, which some markets refund energy
+tax on (EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST, issue #6735).
+
 The step functions are the reference the prediction engines follow. prediction_kernel.cpp mirrors
 them inline, so the arithmetic must not change without a kernel parity revision bump.
 """
@@ -28,6 +32,11 @@ EXPORT_BUDGET_OFF = 0
 EXPORT_BUDGET_PV_ORIGIN = 1
 EXPORT_BUDGET_PV_EQUIVALENT = 2
 EXPORT_BUDGET_MODE_NAMES = {"off": EXPORT_BUDGET_OFF, "pv_origin": EXPORT_BUDGET_PV_ORIGIN, "pv_equivalent": EXPORT_BUDGET_PV_EQUIVALENT}
+# Order in which the PV / grid ledger takes stored energy out for on-site load and for export:
+# HOUSE_GRID_FIRST is pv_origin's rule (grid energy runs the house, only PV is exported); EXPORT_GRID_FIRST
+# is the export tax refund's rule (grid energy is exported first, the house uses PV first)
+EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST = 0
+EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST = 1
 EXPORT_BUDGET_REPLAY_DAYS = 7
 # A 5 minute meter delta above this (240 kW) is a counter glitch, not energy
 EXPORT_BUDGET_MAX_STEP_KWH = 20.0
@@ -83,21 +92,57 @@ def export_budget_update(mode, bucket, pv_part, grid_part, soc_before, soc_after
     if mode == EXPORT_BUDGET_PV_EQUIVALENT:
         bucket = min(max(bucket + pv_now - export_kwh, 0.0), cap)
         return bucket, pv_part, grid_part
+    pv_frac = min(charge_kwh, pv_now) / charge_kwh if charge_kwh > 0 else 0.0
+    pv_part, grid_part, _ = export_budget_ledger_step(EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST, pv_part, grid_part, soc_before, soc_after, pv_frac, house_frac, cap)
+    return bucket, pv_part, grid_part
+
+
+def export_budget_draw(order, pv_part, grid_part, removed_house, removed_export):
+    """Take stored energy out of the PV and grid parts, returns (pv_part, grid_part, export_from_grid).
+
+    removed_house and removed_export are the stored kWh leaving the battery for on-site load and for
+    export. EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST (pv_origin) serves the house from the grid part first and
+    exports from the PV part; EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST (the export tax refund) exports from
+    the grid part first and serves the house from the PV part. export_from_grid is the stored grid-part
+    energy that left as export, the amount a refund is paid on.
+    """
+    if order == EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST:
+        from_grid = min(grid_part, removed_export)
+        grid_part -= from_grid
+        pv_part = max(pv_part - (removed_export - from_grid), 0.0)
+        from_pv = min(pv_part, removed_house)
+        pv_part -= from_pv
+        grid_part = max(grid_part - (removed_house - from_pv), 0.0)
+        return pv_part, grid_part, from_grid
+    from_grid = min(grid_part, removed_house)
+    grid_part -= from_grid
+    pv_part = max(pv_part - (removed_house - from_grid), 0.0)
+    from_pv = min(pv_part, removed_export)
+    pv_part -= from_pv
+    export_from_grid = removed_export - from_pv
+    grid_part = max(grid_part - export_from_grid, 0.0)
+    return pv_part, grid_part, export_from_grid
+
+
+def export_budget_ledger_step(order, pv_part, grid_part, soc_before, soc_after, pv_frac, house_frac, cap):
+    """Advance the PV / grid split of the stored energy over one step, returns (pv_part, grid_part, export_from_grid).
+
+    A rise in stored energy is split by pv_frac (the share of this step's charge that came from PV); a
+    fall is taken out by export_budget_draw in the given order, house_frac being the share of the battery
+    output that served on-site load. The parts are renormalised to soc_after so they always sum to the
+    SoC, and the PV part is held at the cap (the excess counts as grid). export_from_grid is in stored
+    kWh, before renormalisation.
+    """
     delta = soc_after - soc_before
+    export_from_grid = 0.0
     if delta > 0:
-        pv_frac = min(charge_kwh, pv_now) / charge_kwh if charge_kwh > 0 else 0.0
         pv_part += delta * pv_frac
         grid_part += delta * (1.0 - pv_frac)
     elif delta < 0:
         removed = -delta
         removed_house = removed * house_frac
         removed_export = removed - removed_house
-        from_grid = min(grid_part, removed_house)
-        grid_part -= from_grid
-        pv_part = max(pv_part - (removed_house - from_grid), 0.0)
-        from_pv = min(pv_part, removed_export)
-        pv_part -= from_pv
-        grid_part = max(grid_part - (removed_export - from_pv), 0.0)
+        pv_part, grid_part, export_from_grid = export_budget_draw(order, pv_part, grid_part, removed_house, removed_export)
     total = pv_part + grid_part
     if total > 0:
         scale = soc_after / total
@@ -109,7 +154,18 @@ def export_budget_update(mode, bucket, pv_part, grid_part, soc_before, soc_after
     if pv_part > cap:
         grid_part += pv_part - cap
         pv_part = cap
-    return bucket, pv_part, grid_part
+    return pv_part, grid_part, export_from_grid
+
+
+def export_budget_house_share(order, battery_out, load, pv):
+    """Battery output (AC) that counts as serving on-site load, for a ledger draw order.
+
+    EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST counts the whole load (as pv_origin); EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST
+    lets PV cover the load first, so only what PV leaves uncovered is the house's use of the battery.
+    """
+    if order == EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST:
+        return export_budget_house_from_battery(EXPORT_BUDGET_PV_ORIGIN, battery_out, load, pv)
+    return min(battery_out, max(load - pv, 0.0))
 
 
 def export_budget_floor_percent(soc, exportable, soc_max):

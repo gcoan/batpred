@@ -966,4 +966,5 @@ zcat
 zeroline
 zigbee
 zoneinfo
+zonneplan
 ümlaut
