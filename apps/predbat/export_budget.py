@@ -51,6 +51,82 @@ def parse_export_budget_mode(value):
     return EXPORT_BUDGET_MODE_NAMES.get(value.strip().lower())
 
 
+def export_tax_refund_replay(pv_today, export_today, import_today, load_minutes, soc_max, minutes=EXPORT_BUDGET_REPLAY_DAYS * 24 * 60, step=5, soc_history=None):
+    """Replay measured history through the export tax refund ledger (EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST).
+
+    Returns (grid_share, steps): the share of the stored energy now that is grid energy a refund can be
+    paid on, or None when there is no usable history. Every choice errs towards a smaller refund, the
+    opposite of pv_origin's replay, because over-crediting the refund would plan exports that earn less
+    than expected: the stored energy at the start of the window counts as PV, charging counts as grid
+    only for the import the house did not use (PV covers the house first), and a drop the house and the
+    meter do not explain (losses, BMS resync) comes off the grid part first. With soc_history (stored kWh
+    keyed by minutes ago) the flow is the measured SoC change; without it the flow is estimated as
+    PV + import - export - load.
+    """
+    series = [pv_today, export_today, import_today, load_minutes]
+    use_soc = bool(soc_history)
+    if use_soc:
+        series.append(soc_history)
+    if any(not data for data in series):
+        return None, 0
+    available = min([minutes] + [max(data.keys()) for data in series])
+    available = (available // step) * step
+    pv_part = soc_history.get(available, 0.0) if use_soc else 0.0
+    grid_part = 0.0
+    steps = 0
+    for ago in range(available - step, -1, -step):
+        pv = _replay_delta(pv_today, ago, step)
+        exported = _replay_delta(export_today, ago, step)
+        imported = _replay_delta(import_today, ago, step)
+        load = _replay_delta(load_minutes, ago, step)
+        if pv is None or exported is None or imported is None or load is None:
+            continue
+        if use_soc:
+            flow = _replay_soc_delta(soc_history, ago, step)
+            if flow is None:
+                continue
+        else:
+            flow = pv + imported - exported - load
+        if flow > 0:
+            grid_in = min(flow, max(imported - max(load - pv, 0.0), 0.0))
+            grid_part += grid_in
+            pv_part += flow - grid_in
+        elif flow < 0:
+            out = -flow
+            house = export_budget_house_share(EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST, out, load, pv)
+            to_grid = out - house
+            unexplained = 0.0
+            if use_soc:
+                # The meter bounds what can have left for the grid; the rest is loss or a SoC resync
+                unexplained = max(to_grid - exported, 0.0)
+                to_grid -= unexplained
+            pv_part, grid_part, _ = export_budget_draw(EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST, pv_part, grid_part, house, to_grid)
+            from_grid = min(grid_part, unexplained)
+            grid_part -= from_grid
+            pv_part = max(pv_part - (unexplained - from_grid), 0.0)
+        total = pv_part + grid_part
+        if soc_max > 0 and total > soc_max:
+            pv_part *= soc_max / total
+            grid_part *= soc_max / total
+        steps += 1
+    if steps == 0:
+        return None, 0
+    total = pv_part + grid_part
+    return (grid_part / total if total > 0 else 0.0), steps
+
+
+def export_tax_refund_charge_pv_frac(charge_kwh, grid_to_battery_ac, inverter_loss):
+    """Share of a step's battery charge (charge_kwh, battery side) that came from PV for the refund ledger.
+
+    grid_to_battery_ac is the import that covers the battery's AC charge demand, as metric_battery_grid_charge_cost
+    (#6209) counts it: PV serves the house first, a car that has gone away is met by the grid.
+    """
+    if charge_kwh <= 0:
+        return 0.0
+    grid_dc = max(grid_to_battery_ac, 0.0) * inverter_loss
+    return 1.0 - min(grid_dc / charge_kwh, 1.0)
+
+
 def export_budget_seed_pv_part(soc, pv_share, cap):
     """pv_origin PV part of `soc` stored kWh for a seed PV share, held at the cap"""
     return min(soc * pv_share, cap) if pv_share else 0.0

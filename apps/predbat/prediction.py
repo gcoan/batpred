@@ -33,7 +33,18 @@ from utils import (
     pack_export_limit,
 )
 from car_cancel import cancelled_mask, step_reverted
-from export_budget import EXPORT_BUDGET_OFF, EXPORT_BUDGET_PV_EQUIVALENT, export_budget_battery_export_allowed, export_budget_house_from_battery, export_budget_seed_pv_part, export_budget_update
+from export_budget import (
+    EXPORT_BUDGET_OFF,
+    EXPORT_BUDGET_PV_EQUIVALENT,
+    EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST,
+    export_budget_battery_export_allowed,
+    export_budget_house_from_battery,
+    export_budget_house_share,
+    export_budget_ledger_step,
+    export_budget_seed_pv_part,
+    export_budget_update,
+    export_tax_refund_charge_pv_frac,
+)
 from prediction_batch import EXPORT_FLOOR_SCENARIOS, PredictionBatch, export_end_soc_from_series, floor_export_limits, prediction_cache_key
 from battery_rate_grid import rate_grid_curve
 from prediction_kernel import create_kernel_context, kernel_supported, release_export_limit_buffers, run_prediction_kernel
@@ -140,6 +151,8 @@ class Prediction(PredictionBatch):
             self.export_budget_mode = getattr(base, "export_budget_mode", EXPORT_BUDGET_OFF)
             self.export_budget_cap_kwh = getattr(base, "export_budget_cap_kwh", 0.0)
             self.export_budget_seed = getattr(base, "export_budget_seed", None)
+            self.metric_battery_export_tax_refund = getattr(base, "metric_battery_export_tax_refund", 0.0)
+            self.export_tax_refund_seed = getattr(base, "export_tax_refund_seed", None)
             self.set_charge_freeze = base.set_charge_freeze
             self.set_reserve_enable = base.set_reserve_enable
             self.set_export_freeze = base.set_export_freeze
@@ -856,6 +869,15 @@ class Prediction(PredictionBatch):
         export_budget_capped_minutes = []
         planned_battery_export = 0.0
 
+        # Export tax refund (metric_battery_export_tax_refund, issue #6735): its own PV / grid ledger in the
+        # export-grid-first order credits the refund on stored grid energy as it is exported. Starts from the
+        # replayed grid share (Fetch.update_export_tax_refund_seed); without one all stored energy counts as PV.
+        refund_rate = self.metric_battery_export_tax_refund
+        refund_seed = self.export_tax_refund_seed if refund_rate else None
+        refund_grid_part = soc * refund_seed if refund_seed else 0.0
+        refund_pv_part = soc - refund_grid_part
+        refund_house_frac = 1.0
+
         # Simulate each forward minute
         minute = 0
         while minute < self.forecast_minutes:
@@ -1492,6 +1514,9 @@ class Prediction(PredictionBatch):
                 budget_house_frac = house_from_battery_ac / battery_ac if battery_ac > 0 else 1.0
                 if record:
                     planned_battery_export += battery_export_ac
+            if refund_rate and battery_draw > 0:
+                battery_ac = battery_draw * inverter_loss
+                refund_house_frac = export_budget_house_share(EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST, battery_ac, load_yesterday, pv_ac) / battery_ac
             budget_soc_before = soc
 
             # Adjust battery soc
@@ -1552,6 +1577,18 @@ class Prediction(PredictionBatch):
                 budget_bucket, budget_pv_part, budget_grid_part = export_budget_update(budget_mode, budget_bucket, budget_pv_part, budget_grid_part, budget_soc_before, soc, max(-battery_draw, 0.0), pv_now, budget_house_frac, budget_export, budget_cap)
                 if save:
                     predict_export_budget[minute] = round(budget_bucket if budget_mode == EXPORT_BUDGET_PV_EQUIVALENT else budget_pv_part, 4)
+
+            if refund_rate:
+                refund_pv_frac = 0.0
+                if battery_draw < 0:
+                    # Charge from the grid is the import that covers the battery's AC charge demand, as metric_battery_grid_charge_cost (#6209) counts it
+                    refund_pv_frac = export_tax_refund_charge_pv_frac(-battery_draw, min(diff - car_gone_kwh, -(battery_draw + pv_dc) * inverter_loss_recp), inverter_loss)
+                refund_pv_part, refund_grid_part, refund_export_from_grid = export_budget_ledger_step(EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST, refund_pv_part, refund_grid_part, budget_soc_before, soc, refund_pv_frac, refund_house_frac, soc_max)
+                refund_house_frac = 1.0
+                if refund_export_from_grid > 0 and diff < 0:
+                    # Only grid energy that reaches the meter earns the refund: not losses, not export that a car takes
+                    refund_export = max(0.0, -diff - car_load_energy_bypass) if not car_energy_reported_load else -diff
+                    metric -= refund_rate * min(refund_export_from_grid * budget_stored_to_ac, refund_export)
 
             # Metric keep - pretend the battery is empty and you have to import instead of using the battery
             if best_soc_keep > 0 and soc <= best_soc_keep:

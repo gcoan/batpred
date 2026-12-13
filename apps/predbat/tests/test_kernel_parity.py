@@ -167,6 +167,8 @@ SCENARIO_STATE_ATTRS = [
     "export_budget_mode",
     "export_budget_cap_kwh",
     "export_budget_seed",
+    "metric_battery_export_tax_refund",
+    "export_tax_refund_seed",
 ]
 
 # The switch that lets an export cancel a car slot - a config item rather than an attribute, so it is
@@ -1276,6 +1278,31 @@ def run_export_budget_parity_tests(my_predbat):
                     pv90_step=pv90,
                     load90_step=load,
                 )
+        # Export tax refund (#6735): alone and alongside pv_equivalent, with and without a seed
+        for case, mode, refund_seed in itertools.product(BUDGET_CASES, (0, 2), (None, 0.6)):
+            args = setup_budget_case(my_predbat, case)
+            my_predbat.export_budget_mode = mode
+            my_predbat.export_budget_seed = case["seed"] if mode else None
+            my_predbat.metric_battery_export_tax_refund = 10.65
+            my_predbat.export_tax_refund_seed = refund_seed
+            pv, load = args["pv_step"], args["load_step"]
+            for scenario in (PV_SCENARIO_NOMINAL, PV_SCENARIO_PV10):
+                failed |= dual_run(
+                    "refund_{}_m{}_seed{}_s{}".format(case["name"], mode, refund_seed, scenario),
+                    my_predbat,
+                    pv,
+                    {m: v * 0.5 for m, v in pv.items()},
+                    load,
+                    load,
+                    args["charge_limit"],
+                    args["charge_window"],
+                    args["export_window"],
+                    [0.0 for _ in args["export_window"]],
+                    scenario,
+                    args["end_record"],
+                )
+        my_predbat.metric_battery_export_tax_refund = 0.0
+        my_predbat.export_tax_refund_seed = None
         # Seed present but mode off must be ignored by both engines
         args = setup_budget_case(my_predbat, BUDGET_CASES[1])
         my_predbat.export_budget_mode = 0
@@ -1389,6 +1416,34 @@ def run_random_sweep_tests(my_predbat, count=150):
         budget_count += 1
         if failed:
             print("Random sweep failed at seed {} with export budget".format(seed))
+            break
+
+        # The same configuration with the export tax refund (#6735). Own generator, so every scenario above is unchanged.
+        rng_refund = random.Random(seed + 4000000)
+        my_predbat.metric_battery_export_tax_refund = round(rng_refund.uniform(0.5, 15.0), 2)
+        my_predbat.export_tax_refund_seed = rng_refund.choice([None, round(rng_refund.uniform(0, 1), 3)])
+        refund_scenario = rng_refund.choice([PV_SCENARIO_NOMINAL, PV_SCENARIO_PV10, PV_SCENARIO_PV90])
+        refund_load_scale = rng_refund.uniform(0.0, 0.5)
+        failed |= dual_run(
+            "random_{}_refund_s{}".format(seed, refund_scenario),
+            my_predbat,
+            pv_step,
+            pv10_step,
+            {minute: value * refund_load_scale for minute, value in load_step.items()},
+            {minute: value * refund_load_scale for minute, value in load10_step.items()},
+            charge_limit,
+            charge_window,
+            export_window,
+            export_limits,
+            refund_scenario,
+            end_record,
+            pv90_step=pv90_step,
+            load90_step={minute: value * refund_load_scale for minute, value in load90_step.items()},
+        )
+        my_predbat.metric_battery_export_tax_refund = 0.0
+        my_predbat.export_tax_refund_seed = None
+        if failed:
+            print("Random sweep failed at seed {} with export tax refund".format(seed))
             break
     print("Random sweep ran {} export budget configurations".format(budget_count))
     print(

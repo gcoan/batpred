@@ -68,7 +68,8 @@
 // ABI 14: the car cancel branch's ABI 13 merged with main's ABI 12 - the cancel table and the PK_CURVE_WIDTH curve rows.
 // ABI 15: inverter_reserve_full_only_above_80 follows inverter_support_feedin_first in PkContext (#6423).
 // ABI 16: PkContext gained export_budget_mode, export_budget_cap and the export budget seed at the end.
-#define PK_ABI_VERSION 16
+// ABI 17: PkContext gained export_tax_refund and export_tax_refund_seed_grid_share at the end.
+#define PK_ABI_VERSION 17
 #define PK_CURVE_WIDTH 103 // a rate grid curve row: 101 SoC percents, the rated rate, then the absolute temperature cap
 // Parity 14: the explicit (mode, target, power) fields replace the packed double throughout the hot
 // loop (see the ABI 6 note); the floor a target exports to now reads the target field, matching
@@ -98,7 +99,9 @@
 // export_budget.py; a capped step recomputes the grid balance before the iBoost solar excess.
 // Parity 27: pv_origin holds the PV part of the stored energy at export_budget_cap (export_budget.py), in the
 // seed and after every step, so a battery bigger than the export allowance stores the rest as grid.
-#define PK_PARITY_REVISION 27
+// Parity 28: optional export tax refund (metric_battery_export_tax_refund) credits stored grid energy as it is
+// exported, through its own PV / grid ledger in the export-grid-first order (export_budget.py).
+#define PK_PARITY_REVISION 28
 #define PK_MAX_CARS 8
 #define PK_CANCEL_MAX_SLOTS 64 // Must equal car_cancel.py CAR_CANCEL_MAX_SLOTS (it sizes PkContext's cancel arrays), so a change to either needs an ABI bump - the cancelled set is a 64-bit mask
 #define PK_RUN_EVERY 5 // const.py RUN_EVERY
@@ -211,6 +214,16 @@ inline void pk_export_budget_update(int32_t mode, double &bucket, double &pv_par
     }
     const double pv_frac = charge_kwh > 0 ? std::min(charge_kwh, pv_now) / charge_kwh : 0.0;
     pk_export_budget_ledger_step(PK_EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST, pv_part, grid_part, soc_before, soc_after, pv_frac, house_frac, cap);
+}
+
+// Mirror of export_budget.export_tax_refund_charge_pv_frac
+inline double pk_export_tax_refund_charge_pv_frac(double charge_kwh, double grid_to_battery_ac, double inverter_loss)
+{
+    if (charge_kwh <= 0) {
+        return 0.0;
+    }
+    const double grid_dc = std::max(grid_to_battery_ac, 0.0) * inverter_loss;
+    return 1.0 - std::min(grid_dc / charge_kwh, 1.0);
 }
 
 // Mirror of export_budget.export_budget_house_share
@@ -508,6 +521,8 @@ struct PkContext {
     double export_budget_cap;             // kWh, resolved (soc_max when not configured)
     double export_budget_seed_bucket;     // pv_equivalent bucket at minutes_now
     double export_budget_seed_pv_share;   // pv_origin share of the stored energy that is PV
+    double export_tax_refund;             // metric_battery_export_tax_refund, p/kWh (0 off)
+    double export_tax_refund_seed_grid_share; // export tax refund share of the stored energy that is grid (0 no seed)
 };
 
 // Per-scenario inputs; field order MUST match the ctypes Structure in prediction_kernel.py.
@@ -1192,6 +1207,13 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
     double budget_grid_part = soc - budget_pv_part;
     const double budget_stored_to_ac = battery_loss_discharge * inverter_loss;
 
+    // Export tax refund ledger (issue #6735) - prediction.py run_prediction refund block
+    const double refund_rate = c->export_tax_refund;
+    const double refund_seed = refund_rate ? c->export_tax_refund_seed_grid_share : 0.0;
+    double refund_grid_part = refund_seed ? soc * refund_seed : 0.0;
+    double refund_pv_part = soc - refund_grid_part;
+    double refund_house_frac = 1.0;
+
     // Simulate each forward step - prediction.py:570-1200
     for (int32_t k = 0; k < n_steps; k++) {
         const int32_t minute = k * step;
@@ -1802,6 +1824,10 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
             }
             budget_house_frac = battery_ac > 0 ? house_from_battery_ac / battery_ac : 1.0;
         }
+        if (refund_rate && battery_draw > 0) {
+            const double battery_ac = battery_draw * inverter_loss;
+            refund_house_frac = pk_export_budget_house_share(PK_EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST, battery_ac, load_yesterday, pv_ac) / battery_ac;
+        }
         const double budget_soc_before = soc;
 
         // Adjust battery soc - prediction.py:1060-1064
@@ -1868,6 +1894,20 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
                 budget_export = !c->car_energy_reported_load ? std::max(0.0, -diff - car_load_energy_bypass) : -diff;
             }
             pk_export_budget_update(budget_mode, budget_bucket, budget_pv_part, budget_grid_part, budget_soc_before, soc, std::max(-battery_draw, 0.0), pv_now, budget_house_frac, budget_export, budget_cap);
+        }
+
+        // Export tax refund - credit stored grid energy as it is exported (prediction.py)
+        if (refund_rate) {
+            double refund_pv_frac = 0.0;
+            if (battery_draw < 0) {
+                refund_pv_frac = pk_export_tax_refund_charge_pv_frac(-battery_draw, std::min(diff - car_gone_kwh, -(battery_draw + pv_dc) * inverter_loss_recp), inverter_loss);
+            }
+            const double refund_export_from_grid = pk_export_budget_ledger_step(PK_EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST, refund_pv_part, refund_grid_part, budget_soc_before, soc, refund_pv_frac, refund_house_frac, soc_max);
+            refund_house_frac = 1.0;
+            if (refund_export_from_grid > 0 && diff < 0) {
+                const double refund_export = !c->car_energy_reported_load ? std::max(0.0, -diff - car_load_energy_bypass) : -diff;
+                metric -= refund_rate * std::min(refund_export_from_grid * budget_stored_to_ac, refund_export);
+            }
         }
 
         // Metric keep - prediction.py:1100-1102

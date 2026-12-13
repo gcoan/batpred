@@ -77,7 +77,7 @@ from const import (
 from predbat_metrics import metrics
 from futurerate import FutureRate
 from axle import fetch_axle_sessions, load_axle_slot, fetch_axle_active
-from export_budget import EXPORT_BUDGET_OFF, EXPORT_BUDGET_PV_ORIGIN, EXPORT_BUDGET_MODE_NAMES, EXPORT_BUDGET_REPLAY_DAYS, parse_export_budget_mode, export_budget_replay
+from export_budget import EXPORT_BUDGET_OFF, EXPORT_BUDGET_PV_ORIGIN, EXPORT_BUDGET_MODE_NAMES, EXPORT_BUDGET_REPLAY_DAYS, parse_export_budget_mode, export_budget_replay, export_tax_refund_replay
 
 import ast
 import math
@@ -1610,6 +1610,7 @@ class Fetch:
         self.export_budget_seed = None
         self.export_budget_noncompliant_kwh = 0.0
         self.export_budget_replay_steps = 0
+        self.export_tax_refund_seed = None
         self.carbon_today_sofar = 0
         self.import_today = {}
         self.export_today = {}
@@ -2097,6 +2098,7 @@ class Fetch:
         self.export_budget_seed = None
         self.export_budget_noncompliant_kwh = 0.0
         self.export_budget_replay_steps = 0
+        self.update_export_tax_refund_seed()
         if not self.export_budget_mode:
             return
         cap = self.export_budget_cap_kwh if self.export_budget_cap_kwh > 0 else self.soc_max
@@ -2111,6 +2113,25 @@ class Fetch:
         self.export_budget_seed = seed
         self.export_budget_noncompliant_kwh = noncompliant
         self.export_budget_replay_steps = steps
+
+    def update_export_tax_refund_seed(self):
+        """Replay the measured history to find the share of the stored energy now that is grid energy a refund can be paid on.
+
+        Leaves export_tax_refund_seed at None (the prediction then counts all stored energy as PV, the cautious
+        choice for a refund) when the refund is off or there is no usable history.
+        """
+        self.export_tax_refund_seed = None
+        if not self.metric_battery_export_tax_refund:
+            return
+        soc_history = self.fetch_export_budget_soc_history()
+        if not soc_history:
+            self.log("Warn: Export tax refund has no battery SoC history - estimating the battery flow from pv/import/export/load")
+        seed, steps = export_tax_refund_replay(self.pv_today, self.export_today, self.import_today, self.load_minutes, self.soc_max, soc_history=soc_history)
+        if seed is None:
+            self.log("Warn: Export tax refund has no usable pv/export/import/load history - counting the stored energy as PV, so no refund on it")
+        else:
+            self.log("Export tax refund: {:.1f}% of the stored energy is grid energy (replayed {} steps)".format(seed * 100.0, steps))
+        self.export_tax_refund_seed = seed
 
     def fetch_export_budget_soc_history(self):
         """Stored kWh keyed by minutes ago over the export budget replay window, summed across inverters.
@@ -5437,6 +5458,18 @@ class Fetch:
         if budget_mode:
             mode_name = [name for name, value in EXPORT_BUDGET_MODE_NAMES.items() if value == budget_mode][0]
             self.log("Export energy budget enabled in {} mode".format(mode_name))
+        refund_arg = self.get_arg("metric_battery_export_tax_refund", 0.0) or 0.0
+        try:
+            refund = float(refund_arg)
+        except (TypeError, ValueError):
+            refund = -1.0
+        if refund < 0:
+            self.log("Warn: metric_battery_export_tax_refund {} must be zero or a positive rate - export tax refund disabled".format(refund_arg))
+            refund = 0.0
+        if refund > 0 and budget_mode == EXPORT_BUDGET_PV_ORIGIN:
+            self.log("Warn: metric_battery_export_tax_refund is ignored with export_budget_mode pv_origin, which never exports grid energy from the battery")
+            refund = 0.0
+        self.metric_battery_export_tax_refund = refund
         self.calculate_inday_adjustment = self.get_arg("calculate_inday_adjustment")
         self.calculate_regions = True
         self.calculate_import_low_export = self.get_arg("calculate_import_low_export")

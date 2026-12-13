@@ -11,6 +11,8 @@
 
 import random
 
+from const import PV_SCENARIO_NOMINAL
+from prediction import Prediction
 from export_budget import (
     EXPORT_BUDGET_PV_ORIGIN,
     EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST,
@@ -20,7 +22,10 @@ from export_budget import (
     export_budget_house_share,
     export_budget_ledger_step,
     export_budget_update,
+    export_tax_refund_charge_pv_frac,
+    export_tax_refund_replay,
 )
+from tests.test_export_budget import BUDGET_CASES, cumulative, setup_budget_case
 
 
 def close(a, b, tol=1e-9):
@@ -144,6 +149,112 @@ def test_house_share():
     return failed
 
 
+def test_charge_pv_frac():
+    """The charge split counts as grid only the import that covers the battery's AC charge demand"""
+    failed = False
+    failed = check(failed, close(export_tax_refund_charge_pv_frac(1.0, 1.0, 1.0), 0.0), "all grid")
+    failed = check(failed, close(export_tax_refund_charge_pv_frac(1.0, 0.4, 1.0), 0.6), "part grid")
+    failed = check(failed, close(export_tax_refund_charge_pv_frac(1.0, -0.5, 1.0), 1.0), "exporting while charging is all PV")
+    failed = check(failed, close(export_tax_refund_charge_pv_frac(0.9, 1.0, 0.95), 0.0), "grid above the charge caps at all grid")
+    failed = check(failed, close(export_tax_refund_charge_pv_frac(0.0, 1.0, 1.0), 0.0), "no charge")
+    return failed
+
+
+def test_replay():
+    """The refund replay errs towards a smaller refund"""
+    failed = False
+    # Flow fallback: 4 kWh grid charge, 2 kWh exported from the battery, then 1 kWh PV charge -> 2 grid, 1 PV
+    zero = [0.0] * 7
+    share, steps = export_tax_refund_replay(cumulative([0.0] * 6 + [1.0]), cumulative([0.0] * 4 + [1.0, 1.0, 0.0]), cumulative([1.0] * 4 + [0.0] * 3), cumulative(zero), 10.0)
+    failed = check(failed, steps == 7 and close(share, 2.0 / 3.0), "flow fallback {} {}".format(share, steps))
+    # Zonneplan's example: import 2, house 1, battery 1 -> the stored kWh is grid; then 1 kWh of PV charge
+    share, steps = export_tax_refund_replay(cumulative([0.0, 1.0]), cumulative([0.0, 0.0]), cumulative([2.0, 0.0]), cumulative([1.0, 0.0]), 10.0)
+    failed = check(failed, close(share, 0.5), "house used part of the import {}".format(share))
+    # Measured SoC: the 3 kWh already stored counts as PV, 2 kWh grid charge, then an unexplained 0.3 kWh drop comes off the grid part
+    share, steps = export_tax_refund_replay(cumulative([0.0, 0.0]), cumulative([0.0, 0.0]), cumulative([2.0, 0.0]), cumulative([0.0, 0.0]), 10.0, soc_history={10: 3.0, 5: 5.0, 0: 4.7})
+    failed = check(failed, steps == 2 and close(share, 1.7 / 4.7), "measured SoC unexplained drop {} {}".format(share, steps))
+    # Measured SoC with nothing but the starting energy: all PV, so no refund on it
+    share, steps = export_tax_refund_replay(cumulative([0.0]), cumulative([0.0]), cumulative([0.0]), cumulative([0.0]), 10.0, soc_history={5: 3.0, 0: 3.0})
+    failed = check(failed, close(share, 0.0), "measured SoC start counts as PV {}".format(share))
+    # Battery export with house load and PV: PV covers the house, so the battery's output is all export, taken from the grid part
+    share, steps = export_tax_refund_replay(cumulative([0.0, 0.0, 0.5]), cumulative([0.0, 0.0, 1.0]), cumulative([1.0, 1.0, 0.0]), cumulative([0.0, 0.0, 0.5]), 10.0, soc_history={15: 0.0, 10: 1.0, 5: 2.0, 0: 1.0})
+    failed = check(failed, close(share, 1.0), "export takes the grid part first {}".format(share))
+    # No usable history
+    share, steps = export_tax_refund_replay({}, cumulative([0.0]), cumulative([0.0]), cumulative([0.0]), 10.0)
+    failed = check(failed, share is None and steps == 0, "no history {} {}".format(share, steps))
+    return failed
+
+
+def run_refund_case(my_predbat, case, refund, refund_seed, mode=0):
+    """Run one export budget test case through the Python engine with the export tax refund, returns the result tuple"""
+    args = setup_budget_case(my_predbat, case)
+    my_predbat.export_budget_mode = mode
+    my_predbat.export_budget_seed = case["seed"] if mode else None
+    my_predbat.metric_battery_export_tax_refund = refund
+    my_predbat.export_tax_refund_seed = refund_seed
+    my_predbat.prediction_kernel_enable = False
+    pv, load = args["pv_step"], args["load_step"]
+    prediction = Prediction(my_predbat, pv, pv, load, load, pv, load)
+    return prediction.run_prediction(args["charge_limit"], args["charge_window"], args["export_window"], args["export_limits"], PV_SCENARIO_NOMINAL, args["end_record"], cache=False)
+
+
+def test_engine_refund(my_predbat):
+    """The refund lowers the plan cost by the rate times the stored grid energy exported, and changes nothing else"""
+    failed = False
+    cases = {case["name"]: case for case in BUDGET_CASES}
+    rate = 10.65
+    # (case, refund seed, refunded kWh): night grid charge then export 6 kWh, all grid; sunny charge 2.4 PV + 3.6 grid, then
+    # export all 6 with the grid part first; house cover with a 0.2 grid seed exports 5 of which 2 is grid, none without a seed
+    for name, refund_seed, refunded in (("origin_night_charge", None, 6.0), ("origin_sunny_charge", None, 3.6), ("origin_house_cover", 0.2, 2.0), ("origin_house_cover", None, 0.0)):
+        base = run_refund_case(my_predbat, cases[name], 0.0, None)
+        result = run_refund_case(my_predbat, cases[name], rate, refund_seed)
+        failed = check(failed, close(base[0] - result[0], rate * refunded, 1e-3), "{} seed {} metric {} -> {} expected a {} refund".format(name, refund_seed, base[0], result[0], rate * refunded))
+        failed = check(failed, base[3] == result[3] and base[5] == result[5], "{} the refund changed the export or SoC".format(name))
+    my_predbat.metric_battery_export_tax_refund = 0.0
+    my_predbat.export_tax_refund_seed = None
+    return failed
+
+
+def test_config_and_seed(my_predbat):
+    """The setting is read and checked, ignored with pv_origin, and the seed hook replays history only when it is on"""
+    failed = False
+    saved_args = {key: my_predbat.args.get(key) for key in ("export_budget_mode",)}
+    saved_value = my_predbat.config_index["metric_battery_export_tax_refund"].get("value")
+    saved_expert_mode = my_predbat.config_index["expert_mode"].get("value")
+    # The setting is gated on expert_mode, like metric_battery_cycle
+    my_predbat.expose_config("expert_mode", True, force_ha=True)
+    try:
+        for mode, value, expect in (("off", 10.65, 10.65), ("pv_equivalent", 10.65, 10.65), ("pv_origin", 10.65, 0.0), ("off", 0.0, 0.0)):
+            my_predbat.args["export_budget_mode"] = mode
+            my_predbat.expose_config("metric_battery_export_tax_refund", value, force_ha=True)
+            my_predbat.fetch_config_options()
+            failed = check(failed, close(my_predbat.metric_battery_export_tax_refund, expect), "config {} {} parsed as {}".format(mode, value, my_predbat.metric_battery_export_tax_refund))
+        n = 4
+        my_predbat.pv_today = cumulative([0.0] * n)
+        my_predbat.export_today = cumulative([0.0] * n)
+        my_predbat.import_today = cumulative([1.0] * n)
+        my_predbat.load_minutes = cumulative([0.0] * n)
+        my_predbat.soc_max = 10.0
+        my_predbat.fetch_export_budget_soc_history = lambda: {}
+        my_predbat.metric_battery_export_tax_refund = 10.65
+        my_predbat.update_export_tax_refund_seed()
+        failed = check(failed, my_predbat.export_tax_refund_seed is not None and close(my_predbat.export_tax_refund_seed, 1.0), "seed hook gave {}".format(my_predbat.export_tax_refund_seed))
+        my_predbat.metric_battery_export_tax_refund = 0.0
+        my_predbat.update_export_tax_refund_seed()
+        failed = check(failed, my_predbat.export_tax_refund_seed is None, "seed hook with the refund off left {}".format(my_predbat.export_tax_refund_seed))
+    finally:
+        del my_predbat.fetch_export_budget_soc_history
+        for key, value in saved_args.items():
+            if value is None:
+                my_predbat.args.pop(key, None)
+            else:
+                my_predbat.args[key] = value
+        my_predbat.expose_config("metric_battery_export_tax_refund", saved_value, force_ha=True)
+        my_predbat.expose_config("expert_mode", saved_expert_mode, force_ha=True)
+        my_predbat.fetch_config_options()
+    return failed
+
+
 def run_export_tax_refund_tests(my_predbat):
     """Run the export tax refund ledger tests, returns True on failure"""
     print("**** Running export tax refund tests ****")
@@ -153,4 +264,17 @@ def run_export_tax_refund_tests(my_predbat):
     failed |= test_zonneplan_example()
     failed |= test_mixed_evening()
     failed |= test_house_share()
+    failed |= test_charge_pv_frac()
+    failed |= test_replay()
+    from tests.test_kernel_parity import snapshot_scenario_state, restore_scenario_state
+
+    state = snapshot_scenario_state(my_predbat)
+    saved = {attr: getattr(my_predbat, attr, None) for attr in ("pv_today", "export_today", "import_today", "load_minutes", "soc_max", "export_tax_refund_seed", "metric_battery_export_tax_refund")}
+    try:
+        failed |= test_engine_refund(my_predbat)
+        failed |= test_config_and_seed(my_predbat)
+    finally:
+        for attr, value in saved.items():
+            setattr(my_predbat, attr, value)
+        restore_scenario_state(my_predbat, state)
     return failed
