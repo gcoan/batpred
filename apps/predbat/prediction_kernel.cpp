@@ -69,7 +69,8 @@
 // ABI 15: inverter_reserve_full_only_above_80 follows inverter_support_feedin_first in PkContext (#6423).
 // ABI 16: PkContext gained export_budget_mode, export_budget_cap and the export budget seed at the end.
 // ABI 17: PkContext gained export_tax_refund and export_tax_refund_seed_grid_share at the end.
-#define PK_ABI_VERSION 17
+// ABI 18 (scratch merge with #6209): PkContext::battery_grid_charge_cost after iboost_rate_threshold_export.
+#define PK_ABI_VERSION 18
 #define PK_CURVE_WIDTH 103 // a rate grid curve row: 101 SoC percents, the rated rate, then the absolute temperature cap
 // Parity 14: the explicit (mode, target, power) fields replace the packed double throughout the hot
 // loop (see the ABI 6 note); the floor a target exports to now reads the target field, matching
@@ -102,7 +103,9 @@
 // Parity 28: optional export tax refund (metric_battery_export_tax_refund) credits stored grid energy as it is
 // exported, through its own PV / grid ledger in the export-grid-first order (export_budget.py).
 // Parity 29: the export tax refund counts grid charge only in a forced charge step.
-#define PK_PARITY_REVISION 29
+// Parity 30 (scratch merge with #6209): metric_battery_grid_charge_cost adds a cost per kWh of grid import that covers
+// the battery's AC charge demand, after a gone car's share of the import.
+#define PK_PARITY_REVISION 30
 #define PK_MAX_CARS 8
 #define PK_CANCEL_MAX_SLOTS 64 // Must equal car_cancel.py CAR_CANCEL_MAX_SLOTS (it sizes PkContext's cancel arrays), so a change to either needs an ABI bump - the cancelled set is a 64-bit mask
 #define PK_RUN_EVERY 5 // const.py RUN_EVERY
@@ -487,6 +490,7 @@ struct PkContext {
     double iboost_min_soc;
     double iboost_rate_threshold;
     double iboost_rate_threshold_export;
+    double battery_grid_charge_cost; // prediction.py metric_battery_grid_charge_cost (ABI 16)
 
     int32_t n_steps;
     int32_t minutes_now;
@@ -1171,6 +1175,7 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
     const double inverter_loss = c->inverter_loss;
     const double inverter_loss_ac = inverter_hybrid ? inverter_loss : 1.0;
     const double inverter_loss_recp = 1.0 / inverter_loss;
+    const double battery_grid_charge_cost = c->battery_grid_charge_cost;
     const double inverter_limit = c->inverter_limit * step;
     const double export_limit = c->export_limit * step;
     const double pv_ac_limit = c->pv_ac_limit * step;
@@ -1947,6 +1952,13 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
             if (car_gone_kwh != 0) {
                 // The car's share of the import is paid at its own rate, not the worst-case rate
                 metric -= std::min(diff, car_gone_kwh) * (import_rate - car_gone_cost / car_gone_kwh);
+            }
+            if (battery_grid_charge_cost != 0.0) {
+                // Extra cost on grid energy that ends up in the battery - prediction.py battery_grid_charge_cost
+                const double grid_to_battery = std::min(diff - car_gone_kwh, -(battery_draw + pv_dc) * inverter_loss_recp);
+                if (grid_to_battery > 0) {
+                    metric += battery_grid_charge_cost * grid_to_battery;
+                }
             }
         } else {
             // Export

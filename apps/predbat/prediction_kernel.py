@@ -38,7 +38,8 @@ from utils import in_car_slot, in_iboost_slot
 # ABI 15: inverter_reserve_full_only_above_80 follows inverter_support_feedin_first in PkContext (#6423).
 # ABI 16: the export budget fields at the end of PkContext.
 # ABI 17: export_tax_refund and its seed grid share at the end of PkContext (#6735).
-KERNEL_ABI_VERSION = 17
+# ABI 18 (scratch merge with #6209): battery_grid_charge_cost after iboost_rate_threshold_export.
+KERNEL_ABI_VERSION = 18
 # Parity 22 (car cancel branch): an export over a cancellable car slot cancels it - car load off, buy-back penalty, dispatch rate reverted -
 # merged with main's parity 20. Parity 23 (main): the battery rate grids. Parity 24: both.
 # Parity 25: a Powerwall hold in the 81-96% band charges its grid top-up losses to metric_keep (#6423).
@@ -46,7 +47,8 @@ KERNEL_ABI_VERSION = 17
 # Parity 27: pv_origin holds the PV part of the stored energy at the export budget cap.
 # Parity 28: the optional export tax refund (metric_battery_export_tax_refund) credits stored grid energy as it is exported (#6735).
 # Parity 29: the export tax refund counts grid charge only in a forced charge step.
-KERNEL_PARITY_REVISION = 29
+# Parity 30 (scratch merge with #6209): metric_battery_grid_charge_cost, a cost per kWh of grid energy into the battery.
+KERNEL_PARITY_REVISION = 30
 
 # Maximum number of cars supported by the kernel (PK_MAX_CARS in prediction_kernel.cpp)
 KERNEL_MAX_CARS = PREDBAT_MAX_CARS
@@ -133,6 +135,7 @@ class PkContext(ctypes.Structure):
         ("iboost_min_soc", ctypes.c_double),
         ("iboost_rate_threshold", ctypes.c_double),
         ("iboost_rate_threshold_export", ctypes.c_double),
+        ("battery_grid_charge_cost", ctypes.c_double),
         ("n_steps", ctypes.c_int32),
         ("minutes_now", ctypes.c_int32),
         ("forecast_minutes", ctypes.c_int32),
@@ -911,6 +914,7 @@ def create_kernel_context(pred, static_cache=None):
         ctx.iboost_min_soc = pred.iboost_min_soc
         ctx.iboost_rate_threshold = pred.iboost_rate_threshold
         ctx.iboost_rate_threshold_export = pred.iboost_rate_threshold_export
+        ctx.battery_grid_charge_cost = pred.metric_battery_grid_charge_cost
 
         ctx.n_steps = n_steps
         ctx.minutes_now = minutes_now
