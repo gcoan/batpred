@@ -119,7 +119,8 @@ def export_tax_refund_charge_pv_frac(charge_kwh, grid_to_battery_ac, inverter_lo
     """Share of a step's battery charge (charge_kwh, battery side) that came from PV for the refund ledger.
 
     grid_to_battery_ac is the import that covers the battery's AC charge demand, as metric_battery_grid_charge_cost
-    (#6209) counts it: PV serves the house first, a car that has gone away is met by the grid.
+    (#6209) counts it: PV serves the house first, a car that has gone away is met by the grid. The prediction passes it only
+    for forced charge steps; any other charge is surplus PV.
     """
     if charge_kwh <= 0:
         return 0.0

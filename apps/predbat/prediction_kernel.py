@@ -45,7 +45,8 @@ KERNEL_ABI_VERSION = 17
 # Parity 26: the optional export energy budget (export_budget_mode) caps forced battery export.
 # Parity 27: pv_origin holds the PV part of the stored energy at the export budget cap.
 # Parity 28: the optional export tax refund (metric_battery_export_tax_refund) credits stored grid energy as it is exported (#6735).
-KERNEL_PARITY_REVISION = 28
+# Parity 29: the export tax refund counts grid charge only in a forced charge step.
+KERNEL_PARITY_REVISION = 29
 
 # Maximum number of cars supported by the kernel (PK_MAX_CARS in prediction_kernel.cpp)
 KERNEL_MAX_CARS = PREDBAT_MAX_CARS

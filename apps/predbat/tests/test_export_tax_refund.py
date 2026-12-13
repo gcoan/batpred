@@ -185,9 +185,11 @@ def test_replay():
     return failed
 
 
-def run_refund_case(my_predbat, case, refund, refund_seed, mode=0):
-    """Run one export budget test case through the Python engine with the export tax refund, returns the result tuple"""
+def run_refund_case(my_predbat, case, refund, refund_seed, mode=0, overrides=None, save=None):
+    """Run one export budget test case through the Python engine with the export tax refund, returns the result tuple (and the prediction when save is set)"""
     args = setup_budget_case(my_predbat, case)
+    for attr, value in (overrides or {}).items():
+        setattr(my_predbat, attr, value)
     my_predbat.export_budget_mode = mode
     my_predbat.export_budget_seed = case["seed"] if mode else None
     my_predbat.metric_battery_export_tax_refund = refund
@@ -195,7 +197,28 @@ def run_refund_case(my_predbat, case, refund, refund_seed, mode=0):
     my_predbat.prediction_kernel_enable = False
     pv, load = args["pv_step"], args["load_step"]
     prediction = Prediction(my_predbat, pv, pv, load, load, pv, load)
-    return prediction.run_prediction(args["charge_limit"], args["charge_window"], args["export_window"], args["export_limits"], PV_SCENARIO_NOMINAL, args["end_record"], cache=False)
+    result = prediction.run_prediction(args["charge_limit"], args["charge_window"], args["export_window"], args["export_limits"], PV_SCENARIO_NOMINAL, args["end_record"], save=save, cache=False)
+    return (result, prediction) if save else result
+
+
+def test_surplus_pv_charge_not_grid(my_predbat):
+    """Surplus PV charging outside a forced charge is never grid charge, though the ECO model imports an AC-coupled inverter's conversion loss"""
+    failed = False
+    cases = {case["name"]: case for case in BUDGET_CASES}
+    lossy = {"inverter_loss": 0.96}
+    # PV charges the battery with no charge window, then it exports: the model imports the conversion loss while charging
+    result, prediction = run_refund_case(my_predbat, cases["origin_cap_pv_charge"], 10.65, None, overrides=lossy, save="best")
+    failed = check(failed, result[1] + result[2] > 0, "expected the ECO model's conversion-loss import, got none ({} {})".format(result[1], result[2]))
+    failed = check(failed, close(prediction.export_tax_refund_planned_kwh, 0.0), "surplus PV charge refunded {} kWh".format(prediction.export_tax_refund_planned_kwh))
+    grid_max = max(grid for grid, _, _ in prediction.predict_export_tax_refund.values())
+    failed = check(failed, close(grid_max, 0.0), "surplus PV charge counted {} kWh as grid".format(grid_max))
+    # A forced charge in the sun with the same losses still counts its import as grid, and the export refunds it
+    result, prediction = run_refund_case(my_predbat, cases["origin_sunny_charge"], 10.65, None, overrides=lossy, save="best")
+    failed = check(failed, prediction.export_tax_refund_planned_kwh > 1.0, "forced charge with PV refunded only {} kWh".format(prediction.export_tax_refund_planned_kwh))
+    failed = check(failed, prediction.export_tax_refund_planned_kwh <= result[1] + result[2] + 1e-6, "refund {} above the import {}".format(prediction.export_tax_refund_planned_kwh, result[1] + result[2]))
+    my_predbat.metric_battery_export_tax_refund = 0.0
+    my_predbat.export_tax_refund_seed = None
+    return failed
 
 
 def test_engine_refund(my_predbat):
@@ -272,6 +295,7 @@ def run_export_tax_refund_tests(my_predbat):
     saved = {attr: getattr(my_predbat, attr, None) for attr in ("pv_today", "export_today", "import_today", "load_minutes", "soc_max", "export_tax_refund_seed", "metric_battery_export_tax_refund")}
     try:
         failed |= test_engine_refund(my_predbat)
+        failed |= test_surplus_pv_charge_not_grid(my_predbat)
         failed |= test_config_and_seed(my_predbat)
     finally:
         for attr, value in saved.items():

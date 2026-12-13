@@ -877,6 +877,8 @@ class Prediction(PredictionBatch):
         refund_grid_part = soc * refund_seed if refund_seed else 0.0
         refund_pv_part = soc - refund_grid_part
         refund_house_frac = 1.0
+        predict_export_tax_refund = {}
+        planned_refund_kwh = 0.0
 
         # Simulate each forward minute
         minute = 0
@@ -1579,16 +1581,26 @@ class Prediction(PredictionBatch):
                     predict_export_budget[minute] = round(budget_bucket if budget_mode == EXPORT_BUDGET_PV_EQUIVALENT else budget_pv_part, 4)
 
             if refund_rate:
-                refund_pv_frac = 0.0
-                if battery_draw < 0:
-                    # Charge from the grid is the import that covers the battery's AC charge demand, as metric_battery_grid_charge_cost (#6209) counts it
+                # Charge outside a forced charge is surplus PV
+                refund_pv_frac = 1.0
+                if battery_draw < 0 and force_charging:
+                    # Charge from the grid is the import that covers the battery's AC charge demand, as metric_battery_grid_charge_cost (#6209) counts it,
+                    # and only in a forced charge: outside one the battery charges from surplus PV alone, and the small import the ECO model
+                    # shows there for an AC-coupled inverter's conversion loss is not grid energy reaching the battery
                     refund_pv_frac = export_tax_refund_charge_pv_frac(-battery_draw, min(diff - car_gone_kwh, -(battery_draw + pv_dc) * inverter_loss_recp), inverter_loss)
                 refund_pv_part, refund_grid_part, refund_export_from_grid = export_budget_ledger_step(EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST, refund_pv_part, refund_grid_part, budget_soc_before, soc, refund_pv_frac, refund_house_frac, soc_max)
                 refund_house_frac = 1.0
+                refund_kwh = 0.0
                 if refund_export_from_grid > 0 and diff < 0:
                     # Only grid energy that reaches the meter earns the refund: not losses, not export that a car takes
                     refund_export = max(0.0, -diff - car_load_energy_bypass) if not car_energy_reported_load else -diff
-                    metric -= refund_rate * min(refund_export_from_grid * budget_stored_to_ac, refund_export)
+                    refund_kwh = min(refund_export_from_grid * budget_stored_to_ac, refund_export)
+                    metric -= refund_rate * refund_kwh
+                if record:
+                    planned_refund_kwh += refund_kwh
+                if save:
+                    # Stored grid and PV energy after the step, and the exported grid energy refunded in it
+                    predict_export_tax_refund[minute] = (round(refund_grid_part, 4), round(refund_pv_part, 4), round(refund_kwh, 4))
 
             # Metric keep - pretend the battery is empty and you have to import instead of using the battery
             if best_soc_keep > 0 and soc <= best_soc_keep:
@@ -1746,6 +1758,8 @@ class Prediction(PredictionBatch):
             self.predict_export_budget_start = predict_export_budget_start
             self.export_budget_capped_minutes = export_budget_capped_minutes
             self.export_budget_planned_battery_export = round(planned_battery_export, 4)
+            self.predict_export_tax_refund = predict_export_tax_refund
+            self.export_tax_refund_planned_kwh = round(planned_refund_kwh, 4)
             self.pv_kwh_h0 = round(pv_kwh_h0, 4)
             self.import_kwh_h0 = round(import_kwh_h0, 4)
             self.export_kwh_h0 = round(export_kwh_h0, 4)

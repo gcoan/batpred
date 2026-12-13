@@ -101,7 +101,8 @@
 // seed and after every step, so a battery bigger than the export allowance stores the rest as grid.
 // Parity 28: optional export tax refund (metric_battery_export_tax_refund) credits stored grid energy as it is
 // exported, through its own PV / grid ledger in the export-grid-first order (export_budget.py).
-#define PK_PARITY_REVISION 28
+// Parity 29: the export tax refund counts grid charge only in a forced charge step.
+#define PK_PARITY_REVISION 29
 #define PK_MAX_CARS 8
 #define PK_CANCEL_MAX_SLOTS 64 // Must equal car_cancel.py CAR_CANCEL_MAX_SLOTS (it sizes PkContext's cancel arrays), so a change to either needs an ABI bump - the cancelled set is a 64-bit mask
 #define PK_RUN_EVERY 5 // const.py RUN_EVERY
@@ -1898,8 +1899,9 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
 
         // Export tax refund - credit stored grid energy as it is exported (prediction.py)
         if (refund_rate) {
-            double refund_pv_frac = 0.0;
-            if (battery_draw < 0) {
+            // Charge outside a forced charge is surplus PV
+            double refund_pv_frac = 1.0;
+            if (battery_draw < 0 && force_charging) {
                 refund_pv_frac = pk_export_tax_refund_charge_pv_frac(-battery_draw, std::min(diff - car_gone_kwh, -(battery_draw + pv_dc) * inverter_loss_recp), inverter_loss);
             }
             const double refund_export_from_grid = pk_export_budget_ledger_step(PK_EXPORT_BUDGET_ORDER_EXPORT_GRID_FIRST, refund_pv_part, refund_grid_part, budget_soc_before, soc, refund_pv_frac, refund_house_frac, soc_max);
