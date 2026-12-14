@@ -2805,6 +2805,34 @@ class Output:
             if window["start"] in self.manual_export_times and any(window["start"] <= minute < window["end"] for minute in capped):
                 self.log("Export energy budget capped manual export {} - {}: the budget does not allow the full export".format(self.time_abs_str(window["start"]), self.time_abs_str(window["end"])))
 
+    def publish_export_tax_refund(self):
+        """Publish <prefix>.export_tax_refund: the energy tax refund in the best plan, with the stored grid energy now and its forecast in results"""
+        refund = self.metric_battery_export_tax_refund
+        if not refund:
+            return
+        seed = self.export_tax_refund_seed
+        grid_part = self.soc_kw * seed if seed else 0.0
+        planned_kwh = self.export_tax_refund_planned_kwh
+        attributes = {
+            "friendly_name": "Export tax refund",
+            "state_class": "measurement",
+            "unit_of_measurement": "kWh",
+            "icon": "mdi:cash-refund",
+            "refund_rate": dp2(refund),
+            "planned_refund_value": dp2(planned_kwh * refund),
+            "grid_share_now": dp2((seed or 0.0) * 100.0),
+            "grid_part_kwh": dp2(grid_part),
+            "pv_part_kwh": dp2(self.soc_kw - grid_part),
+            "settlement_minutes": self.export_tax_refund_settlement_minutes,
+        }
+        # Forecast from the best plan: the stored grid energy now, then after each step
+        forecast = {(self.midnight_utc + timedelta(minutes=self.minutes_now)).strftime(TIME_FORMAT): dp2(grid_part)}
+        for minute, (grid, _pv, _refund_kwh) in self.predict_export_tax_refund.items():
+            forecast[(self.midnight_utc + timedelta(minutes=self.minutes_now + minute + PREDICT_STEP)).strftime(TIME_FORMAT)] = dp2(grid)
+        attributes["results"] = self.filtered_times(forecast)
+        self.dashboard_item(self.prefix + ".export_tax_refund", state=dp2(planned_kwh), attributes=attributes)
+        self.log("Export tax refund: {} kWh of stored grid energy refunded in the plan, worth {}, {} kWh of grid energy stored now".format(dp2(planned_kwh), dp2(planned_kwh * refund), dp2(grid_part)))
+
     def publish_export_limit(self, export_window, export_limits, best):
         """
         Create entity to chart export limit

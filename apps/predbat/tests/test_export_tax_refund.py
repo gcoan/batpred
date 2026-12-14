@@ -13,6 +13,7 @@ import random
 
 from const import PV_SCENARIO_NOMINAL
 from prediction import Prediction
+from utils import dp1
 from export_budget import (
     EXPORT_BUDGET_PV_ORIGIN,
     EXPORT_BUDGET_ORDER_HOUSE_GRID_FIRST,
@@ -310,6 +311,96 @@ def test_config_and_seed(my_predbat):
     return failed
 
 
+def test_export_ranking(my_predbat):
+    """With the refund on, forced exports are ranked on export rate + refund; freeze exports and charges are unchanged"""
+    failed = False
+    saved = {
+        attr: getattr(my_predbat, attr, None)
+        for attr in (
+            "minutes_now",
+            "calculate_best_charge",
+            "calculate_best_export",
+            "set_charge_freeze",
+            "set_export_freeze",
+            "carbon_enable",
+            "inverter_loss",
+            "battery_loss",
+            "battery_loss_discharge",
+            "metric_battery_cycle",
+            "metric_self_sufficiency",
+            "metric_battery_export_tax_refund",
+            "calculate_export_first",
+            "prediction",
+        )
+    }
+    try:
+        my_predbat.minutes_now = 0
+        my_predbat.calculate_best_charge = True
+        my_predbat.calculate_best_export = True
+        my_predbat.calculate_export_first = True
+        my_predbat.set_charge_freeze = False
+        my_predbat.set_export_freeze = True
+        my_predbat.carbon_enable = False
+        my_predbat.inverter_loss = 0.96
+        my_predbat.battery_loss = 0.97
+        my_predbat.battery_loss_discharge = 0.97
+        my_predbat.metric_battery_cycle = 0.5
+        my_predbat.metric_self_sufficiency = 0.0
+        pv_step = {m: 0.5 for m in range(0, my_predbat.forecast_minutes, 5)}
+        my_predbat.prediction = Prediction(my_predbat, pv_step, pv_step, pv_step, pv_step)
+        charge_windows = [{"start": 120, "end": 180, "average": 20.0}]
+        export_windows = [{"start": 1080, "end": 1140, "average": 15.0}]
+
+        def links(refund):
+            my_predbat.metric_battery_export_tax_refund = refund
+            _sort, window_links, _set, _links = my_predbat.sort_window_by_price_combined(charge_windows, export_windows)
+            return {link["type"]: link["average"] for link in window_links.values()}
+
+        def banded(value):
+            # sort_window_by_price_combined rounds an export to 0.1, then bands it to 0.2
+            return dp1(dp1(value) / 2) * 2
+
+        off = links(0.0)
+        on = links(10.65)
+        failed = check(failed, close(off["d"], banded(15.0 * 0.96 * 0.97 - 0.5)), "export ranked {} with the refund off".format(off["d"]))
+        failed = check(failed, close(on["d"], banded((15.0 + 10.65) * 0.96 * 0.97 - 0.5)), "export ranked {} with the refund on".format(on["d"]))
+        failed = check(failed, on["d"] > on["c"] > off["d"], "with the refund the export {} should outrank the charge {} it did not before ({})".format(on["d"], on["c"], off["d"]))
+        failed = check(failed, on["c"] == off["c"] and on["df"] == off["df"], "the refund changed the charge ({} vs {}) or freeze export ({} vs {}) ranking".format(on["c"], off["c"], on["df"], off["df"]))
+    finally:
+        for attr, value in saved.items():
+            setattr(my_predbat, attr, value)
+    return failed
+
+
+def test_publish_sensor(my_predbat):
+    """predbat.export_tax_refund publishes the planned refund, the stored grid energy now and its forecast; nothing when off"""
+    failed = False
+    entity = my_predbat.prefix + ".export_tax_refund"
+    saved = {attr: getattr(my_predbat, attr, None) for attr in ("metric_battery_export_tax_refund", "export_tax_refund_seed", "export_tax_refund_planned_kwh", "predict_export_tax_refund", "soc_kw", "export_tax_refund_settlement_minutes")}
+    try:
+        my_predbat.dashboard_values.pop(entity, None)
+        my_predbat.metric_battery_export_tax_refund = 0.0
+        my_predbat.publish_export_tax_refund()
+        failed = check(failed, entity not in my_predbat.dashboard_values, "sensor published with the refund off")
+        my_predbat.metric_battery_export_tax_refund = 10.65
+        my_predbat.export_tax_refund_seed = 0.5
+        my_predbat.soc_kw = 8.0
+        my_predbat.export_tax_refund_settlement_minutes = 15
+        my_predbat.export_tax_refund_planned_kwh = 3.0
+        my_predbat.predict_export_tax_refund = {0: (4.0, 4.0, 0.0), 5: (3.5, 4.0, 0.48)}
+        my_predbat.publish_export_tax_refund()
+        item = my_predbat.dashboard_values.get(entity, {})
+        attributes = item.get("attributes", {})
+        failed = check(failed, close(float(item.get("state", -1)), 3.0), "sensor state {}".format(item.get("state")))
+        failed = check(failed, close(attributes.get("planned_refund_value", -1), 31.95) and close(attributes.get("grid_part_kwh", -1), 4.0) and close(attributes.get("pv_part_kwh", -1), 4.0), "sensor attributes {}".format(attributes))
+        failed = check(failed, close(attributes.get("grid_share_now", -1), 50.0) and attributes.get("settlement_minutes") == 15 and len(attributes.get("results", {})) >= 1, "sensor attributes {}".format(attributes))
+    finally:
+        for attr, value in saved.items():
+            setattr(my_predbat, attr, value)
+        my_predbat.dashboard_values.pop(entity, None)
+    return failed
+
+
 def run_export_tax_refund_tests(my_predbat):
     """Run the export tax refund ledger tests, returns True on failure"""
     print("**** Running export tax refund tests ****")
@@ -329,6 +420,8 @@ def run_export_tax_refund_tests(my_predbat):
     try:
         failed |= test_engine_refund(my_predbat)
         failed |= test_surplus_pv_charge_not_grid(my_predbat)
+        failed |= test_export_ranking(my_predbat)
+        failed |= test_publish_sensor(my_predbat)
         failed |= test_config_and_seed(my_predbat)
     finally:
         for attr, value in saved.items():

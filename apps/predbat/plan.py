@@ -3073,6 +3073,7 @@ class Plan:
                 if self.car_cancel_enabled():
                     self.publish_car_plan(after_plan=True)
                 self.publish_export_budget()
+                self.publish_export_tax_refund()
 
                 # Compute marginal energy cost matrix (what-if extra load scenarios)
                 self.calculate_marginal_costs()
@@ -4092,11 +4093,15 @@ class Plan:
 
         # Add export windows
         export_io_run_starts = self._io_run_starts(export_windows)
+        # With the export tax refund (#6735) a battery export of stored grid energy also earns the refund, so rank forced
+        # exports on export rate + refund. This only orders the search: each plan's cost still comes from the prediction,
+        # which credits the refund on stored grid energy alone, so an export of PV energy gains nothing from it.
+        export_refund = getattr(self, "metric_battery_export_tax_refund", 0.0) or 0.0
         if self.calculate_best_export:
             id = 0
             for window in export_windows:
                 # Account for losses in average rate as it makes export value lower
-                average = window["average"] * self.inverter_loss * self.battery_loss_discharge - self.metric_battery_cycle
+                average = (window["average"] + export_refund) * self.inverter_loss * self.battery_loss_discharge - self.metric_battery_cycle
                 if self.carbon_enable:
                     carbon_intensity = self.carbon_intensity.get(max(window["start"] - self.minutes_now, 0), 0)
                     average += dp1(carbon_intensity * self.carbon_metric / 1000.0)
@@ -6397,6 +6402,8 @@ class Plan:
                 self.predict_export_budget = pred.predict_export_budget
                 self.export_budget_capped_minutes = pred.export_budget_capped_minutes
                 self.export_budget_planned_battery_export = pred.export_budget_planned_battery_export
+                self.predict_export_tax_refund = pred.predict_export_tax_refund
+                self.export_tax_refund_planned_kwh = pred.export_tax_refund_planned_kwh
             elif save == "best10":
                 self.predict_soc_best10 = pred.predict_soc_best
                 self.predict_metric_best10 = pred.predict_metric_best

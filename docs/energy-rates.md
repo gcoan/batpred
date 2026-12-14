@@ -893,6 +893,9 @@ How Predbat counts it:
   grid energy that actually reaches the meter as export - not on conversion losses, and not on export a car takes.
 - Grid energy stays refundable until it is exported, across settlement periods and days.
 - Nothing is added to the value of grid energy still in the battery at the end of the plan.
+- When choosing export windows, the planner ranks a battery export on its export rate plus the refund, so a grid charge
+  followed by an export that only pays with the refund (common on days with a small price spread) is considered.
+  Each plan is still costed by the refund rules above, so exporting PV energy gains nothing from the refund.
 
 Each cycle Predbat replays up to the last 7 days of `pv_today`, `export_today`, `import_today`, `load_today` and the battery's
 `soc_percent` (or `soc_kw`) history to find how much of the energy in the battery now is grid energy. Every choice in the replay
@@ -920,5 +923,9 @@ The setting only changes how history is read; Predbat still plans in 5 minute st
 
 The refund cannot be combined with `export_budget_mode: pv_origin`, which never exports grid energy from the battery; Predbat
 ignores the refund with a warning if both are set. It works alongside `pv_equivalent`.
+
+Predbat publishes `predbat.export_tax_refund`: its state is the grid energy (kWh) the current plan exports and earns the
+refund on, with attributes for the refund rate, the planned refund value, the grid share and grid energy stored now, the
+settlement period, and a forecast of the stored grid energy through the plan in `results`.
 
 This is a planning aid, not tax advice. Check how your supplier calculates the refund.
