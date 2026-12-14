@@ -105,7 +105,8 @@
 // Parity 29: the export tax refund counts grid charge only in a forced charge step.
 // Parity 30 (scratch merge with #6209): metric_battery_grid_charge_cost adds a cost per kWh of grid import that covers
 // the battery's AC charge demand, after a gone car's share of the import.
-#define PK_PARITY_REVISION 30
+// Parity 31 (scratch refresh with #6209 c876d9e): metric_battery_grid_charge_cost counts forced-charge steps only.
+#define PK_PARITY_REVISION 31
 #define PK_MAX_CARS 8
 #define PK_CANCEL_MAX_SLOTS 64 // Must equal car_cancel.py CAR_CANCEL_MAX_SLOTS (it sizes PkContext's cancel arrays), so a change to either needs an ABI bump - the cancelled set is a 64-bit mask
 #define PK_RUN_EVERY 5 // const.py RUN_EVERY
@@ -1953,8 +1954,9 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
                 // The car's share of the import is paid at its own rate, not the worst-case rate
                 metric -= std::min(diff, car_gone_kwh) * (import_rate - car_gone_cost / car_gone_kwh);
             }
-            if (battery_grid_charge_cost != 0.0) {
-                // Extra cost on grid energy that ends up in the battery - prediction.py battery_grid_charge_cost
+            if (battery_grid_charge_cost != 0.0 && force_charging) {
+                // Extra cost on grid energy that ends up in the battery - prediction.py battery_grid_charge_cost.
+                // Only forced-charge steps count: an ECO import while the battery charges is not grid energy into it (#6761).
                 const double grid_to_battery = std::min(diff - car_gone_kwh, -(battery_draw + pv_dc) * inverter_loss_recp);
                 if (grid_to_battery > 0) {
                     metric += battery_grid_charge_cost * grid_to_battery;

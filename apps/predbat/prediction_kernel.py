@@ -48,7 +48,8 @@ KERNEL_ABI_VERSION = 18
 # Parity 28: the optional export tax refund (metric_battery_export_tax_refund) credits stored grid energy as it is exported (#6735).
 # Parity 29: the export tax refund counts grid charge only in a forced charge step.
 # Parity 30 (scratch merge with #6209): metric_battery_grid_charge_cost, a cost per kWh of grid energy into the battery.
-KERNEL_PARITY_REVISION = 30
+# Parity 31 (scratch refresh with #6209 c876d9e): metric_battery_grid_charge_cost counts forced-charge steps only.
+KERNEL_PARITY_REVISION = 31
 
 # Maximum number of cars supported by the kernel (PK_MAX_CARS in prediction_kernel.cpp)
 KERNEL_MAX_CARS = PREDBAT_MAX_CARS
