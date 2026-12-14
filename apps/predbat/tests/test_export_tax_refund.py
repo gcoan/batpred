@@ -271,6 +271,13 @@ def test_config_and_seed(my_predbat):
             my_predbat.expose_config("metric_battery_export_tax_refund", value, force_ha=True)
             my_predbat.fetch_config_options()
             failed = check(failed, close(my_predbat.metric_battery_export_tax_refund, expect), "config {} {} parsed as {}".format(mode, value, my_predbat.metric_battery_export_tax_refund))
+        # Expert mode off: the setting is hidden and the refund is off, whatever it was set to
+        my_predbat.args["export_budget_mode"] = "off"
+        my_predbat.expose_config("metric_battery_export_tax_refund", 10.65, force_ha=True)
+        my_predbat.expose_config("expert_mode", False, force_ha=True)
+        my_predbat.fetch_config_options()
+        failed = check(failed, close(my_predbat.metric_battery_export_tax_refund, 0.0), "expert mode off left the refund at {}".format(my_predbat.metric_battery_export_tax_refund))
+        my_predbat.expose_config("expert_mode", True, force_ha=True)
         # Settlement period: default 15, multiples of 5 from 5 to 60, anything else falls back to 15
         my_predbat.args.pop("export_tax_refund_settlement_minutes", None)
         my_predbat.fetch_config_options()

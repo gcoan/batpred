@@ -37,6 +37,7 @@ from tests.test_solar_surplus import run_solar_surplus_tests
 from tests.test_kernel_parity import run_kernel_parity_tests, run_model_kernel_tests
 from tests.test_export_budget import run_export_budget_tests
 from tests.test_export_tax_refund import run_export_tax_refund_tests
+from tests.test_export_tax_refund_combos import run_export_tax_refund_pairwise_tests, run_export_tax_refund_full_combination_tests, run_export_tax_refund_edge_tests, run_export_tax_refund_planner_smoke_tests, run_export_tax_refund_planner_combination_tests
 from tests.test_prediction_batch import run_prediction_batch_tests
 from tests.test_kernel_static_cache import run_kernel_static_cache_tests
 from tests.test_prediction_release_caches import run_prediction_release_caches_tests
@@ -756,6 +757,11 @@ def main():
         ("kernel_parity", run_kernel_parity_tests, "C++ prediction kernel vs Python engine parity tests", False),
         ("export_budget", run_export_budget_tests, "Export energy budget (export_budget_mode) tests", False),
         ("export_tax_refund", run_export_tax_refund_tests, "Export tax refund PV / grid ledger tests", False),
+        ("export_tax_refund_pairwise", run_export_tax_refund_pairwise_tests, "Export tax refund with other features, every pair of settings", False),
+        ("export_tax_refund_edges", run_export_tax_refund_edge_tests, "Export tax refund edge cases", False),
+        ("export_tax_refund_planner", run_export_tax_refund_planner_smoke_tests, "Export tax refund planner smoke test", False),
+        ("export_tax_refund_planner_combinations", run_export_tax_refund_planner_combination_tests, "Export tax refund planner with export more solar, low power, EV and iBoost", True),
+        ("export_tax_refund_combinations", run_export_tax_refund_full_combination_tests, "Export tax refund with other features, every combination of settings", True),
         ("prediction_batch", run_prediction_batch_tests, "Batched prediction fan-out tests", False),
         ("inverter", run_inverter_tests, "Inverter tests", False),
         ("inverter_rate_no_entity", run_inverter_rate_no_entity_tests, "Rate read-back for an inverter with no rate entity, sent as {power} (#3311)", False),
