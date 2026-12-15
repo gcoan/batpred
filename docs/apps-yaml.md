@@ -442,31 +442,50 @@ Notes:
 
 **Prototype** - for testing on multi-inverter systems only, see [issue #830](https://github.com/springfall2008/batpred/issues/830). It has no effect with a single inverter.
 
-Predbat normally plans for one combined battery, so it can count on full fleet power long after one of the inverters is empty or full.
-With `per_inverter_model` set it tracks the SoC of each inverter instead, and limits each step of the plan to what the inverters can deliver between them:
+Predbat normally plans as if all your batteries were one big battery. That goes wrong when they do not empty or fill together. For example, take a 13.5kWh battery on a 6kW inverter and a 19kWh battery on a 3.6kW inverter, both full.
+Predbat counts on exporting 9.6kW until the combined battery is empty, but the first battery runs out after a little over two hours and only 3.6kW is left. The plan then promises export that cannot happen.
+
+With `per_inverter_model` set, Predbat tracks the SoC of each inverter through the plan and limits each 5 minute step to what the inverters can deliver between them:
 
 ```yaml
   per_inverter_model: judge
 ```
 
 - **off** (the default) - one combined battery.
-- **judge** - the plan is chosen exactly as normal, then its forecast (SoC, cost and the plan table) is worked out per inverter. It does not change what your inverters are told to do or add noticeably to planning time.
-- **plan** - every candidate plan is also worked out per inverter, so Predbat can choose a different plan. The compiled prediction kernel does not have this model, so it is turned off and planning is **much slower**:
-in tests 1 second became 2 to 5 minutes. Predbat does nothing else while it plans, so try this on a debug file before running it live. The plan it finds can be better or worse than the normal one.
+- **judge** - Predbat chooses the plan exactly as it does now, then works out the forecast for that plan (SoC, cost and the plan table) per inverter. Your inverters are told to do the same as with **off**.
+Use it to see whether the forecast is closer to what really happens. It adds very little to planning time.
+- **plan** - Predbat also uses the per-inverter figures while it searches, so it can choose a different plan and your inverters can be told to do something different. The plan can be better or worse than the normal one.
+Planning is **much slower**, as the compiled prediction kernel does not have this model and is turned off: in tests 1 second became 2 to 5 minutes. Predbat does nothing else while it plans, so use this on a debug file and not on a live system.
 
 Predbat logs `Per-inverter model (prototype): mode judge, active` with each plan when it is in use.
+
+What it takes into account for each inverter:
+
+- Its own SoC, battery size, reserve and maximum charge, discharge and export rates, as they are when the plan is made.
+- The charge and discharge power curves, applied at that inverter's own SoC, and the battery temperature curves, applied to its own battery size.
+- Low power charging, worked out for each inverter's own share of the charge.
+
+What it does not do:
+
+- **It does not control inverters separately.** There is still one plan for the whole fleet, so it cannot choose to export from one inverter only, hold one back or rebalance the batteries.
+- **It does not know which inverter supplies the house first.** House load is shared in proportion to the discharge rates until an inverter reaches its reserve. In the example above the 6kW inverter is given 62.5% of the load.
+Real inverters often take the load in order, so the forecast for each battery drifts from reality in Demand (ECO) mode, and a later export can start from the wrong split. There is no setting for the order:
+`demand_discharge_sequence` belongs to the separate `fleet_power_curves_enable` option, and neither is in this version.
+- **It does not know which inverter charges from solar first.** Solar is shared in proportion to the charge rates, where real hybrid inverters usually fill from their own panels first. The limit on charging a hybrid from solar is still that of the whole fleet,
+so solar charging can be overstated once one battery is full.
+- **Hybrid and AC-coupled inverters are not told apart.** `inverter_hybrid`, the losses and the rate scaling are still one setting for the whole fleet, and the inverter and export limits are still added up across it.
+- **Changes later in the plan are not known about.** A reserve or rate that an automation will change later is taken to stay as it is now.
+- Energy moving from one battery to another (cross-charging) is not modelled.
+- Battery rate curves that Predbat has learned from history are learned for the fleet as a whole, so each inverter uses the same one.
+- In **judge** mode the marginal energy costs still come from the combined battery, as does the SoC at which each export stops in the 10% solar scenario.
+
+The forecast SoC is published for the fleet as a whole, not for each inverter. To check it, compare it with your real total SoC, above all after one battery has emptied or filled.
 
 To try the settings on a debug file, from the `coverage` directory:
 
 ```bash
 ./run_all --debug_file predbat_debug.yaml --redo --override per_inverter_model=judge
 ```
-
-What the model does not do:
-
-- Inverters supplying the house are assumed to share the load in proportion to their discharge rates, where real inverters often empty in order.
-- Solar charging is shared in the same way. The limit on charging a hybrid inverter directly from solar is still that of the whole fleet.
-- The inverter and export limits are still added up across the fleet, and energy moving from one battery to another is not modelled.
 
 ### Web interface
 
