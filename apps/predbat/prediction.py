@@ -35,6 +35,7 @@ from utils import (
 from car_cancel import cancelled_mask, step_reverted
 from prediction_batch import EXPORT_FLOOR_SCENARIOS, PredictionBatch, export_end_soc_from_series, floor_export_limits, prediction_cache_key
 from battery_rate_grid import rate_grid_curve
+from fleet_batteries import PER_INVERTER_MODEL_JUDGE, PER_INVERTER_MODEL_OFF, FleetBatteries
 from prediction_kernel import create_kernel_context, kernel_supported, release_export_limit_buffers, run_prediction_kernel
 
 # The limit an inactive export window reads as. Built once at import rather than per minute:
@@ -227,8 +228,18 @@ class Prediction(PredictionBatch):
             self.plan_interval_minutes = base.plan_interval_minutes
             self.charge_scaling10 = base.charge_scaling10
 
+            # PROTOTYPE (#830): one battery per inverter. Only for a prediction of the live battery - yesterday's replays and the
+            # annual model pass their own SoC, which the inverters' SoCs now say nothing about
+            self.fleet_batteries = None
+            self.fleet_judge_only = base.per_inverter_model == PER_INVERTER_MODEL_JUDGE
+            if base.per_inverter_model != PER_INVERTER_MODEL_OFF and soc_kw is None and soc_max is None:
+                self.fleet_batteries = FleetBatteries.from_inverters(base.inverters, self.soc_kw, self.soc_max)
+                if self.fleet_batteries is not None:
+                    self.fleet_rate_grids = base.inverter_rate_grids(self.fleet_batteries.cap, self.fleet_batteries.rate_charge, self.fleet_batteries.rate_discharge)
+
             # C++ prediction kernel context (0 = kernel unavailable, Python engine is used)
-            self.prediction_kernel_enable = getattr(base, "prediction_kernel_enable", False)
+            # The kernel does not have the per-inverter batteries, so it must not score plans that are to be searched for with them
+            self.prediction_kernel_enable = getattr(base, "prediction_kernel_enable", False) and (self.fleet_batteries is None or self.fleet_judge_only)
             self.kernel_handle = 0
             if self.prediction_kernel_enable:
                 self.kernel_handle = create_kernel_context(self, static_cache=kernel_static_cache)
@@ -571,6 +582,15 @@ class Prediction(PredictionBatch):
             memo[temperature] = curves
         return curves
 
+    def fleet_curves(self, temperature):
+        """The per-inverter counterpart of rate_curves(): FleetBatteries.build_curves() for one temperature, memoised the same way."""
+        memo = self.__dict__.setdefault("fleet_curve_memo", {})
+        curves = memo.get(temperature)
+        if curves is None:
+            curves = self.fleet_batteries.build_curves(self.fleet_rate_grids, temperature)
+            memo[temperature] = curves
+        return curves
+
     def run_prediction(self, charge_limit, charge_window, export_window, export_limits, pv_scenario, end_record, save=None, step=PREDICT_STEP, cache=False, export_floor=True, series=True):
         """
         Run a prediction scenario given a charge limit, return the results
@@ -683,6 +703,8 @@ class Prediction(PredictionBatch):
         predict_carbon_g = {}
         minute_left = self.forecast_minutes
         soc = self.soc_kw
+        # PROTOTYPE (#830): this run's own copy of the per-inverter batteries, or None for the aggregate model
+        fleet = self.fleet_batteries.copy() if self.fleet_batteries is not None and (save or not self.fleet_judge_only) else None
         soc_min = self.soc_max
         soc_min_minute = self.minutes_now
         export_kwh = self.export_today_now
@@ -877,6 +899,8 @@ class Prediction(PredictionBatch):
                 charge_rate_curve, discharge_rate_curve = rate_curves(battery_temperature)
                 charge_rate_lookup = rate_curve_function(charge_rate_curve)
                 discharge_rate_lookup = rate_curve_function(discharge_rate_curve)
+                if fleet:
+                    fleet.set_curves(self.fleet_curves(battery_temperature))
                 curve_temperature = battery_temperature
 
             # Once a force discharge is set the four hour rule is disabled
@@ -1118,6 +1142,9 @@ class Prediction(PredictionBatch):
             charge_rate_now_curve_step = charge_rate_now_curve * step
             discharge_rate_now_curve = discharge_rate_lookup(round(soc, 1), discharge_rate_now, soc_max, battery_rate_max_discharge, battery_rate_min) * self.battery_rate_max_scaling_discharge
             discharge_rate_now_curve_step = discharge_rate_now_curve * step
+            if fleet:
+                charge_rate_now_curve_step = fleet.charge_step_limit(charge_rate_now, battery_rate_max_scaling, step, battery_loss)
+                discharge_rate_now_curve_step = fleet.discharge_step_limit(discharge_rate_now, self.battery_rate_max_scaling_discharge, step, battery_loss_discharge)
 
             battery_to_min = max(soc - reserve_expected, 0) * battery_loss_discharge
             battery_to_max = max(soc_max - soc, 0) * battery_loss
@@ -1135,6 +1162,8 @@ class Prediction(PredictionBatch):
                 discharge_rate_now = battery_rate_max_export * export_rate_adjust
                 discharge_rate_now_curve = discharge_rate_lookup(round(soc, 1), discharge_rate_now, soc_max, battery_rate_max_export, battery_rate_min) * self.battery_rate_max_scaling_discharge
                 discharge_rate_now_curve_step = discharge_rate_now_curve * step
+                if fleet:
+                    discharge_rate_now_curve_step = fleet.discharge_step_limit(discharge_rate_now, self.battery_rate_max_scaling_discharge, step, battery_loss_discharge, export=True)
 
                 battery_draw = min(discharge_rate_now_curve_step, battery_to_min)
 
@@ -1260,6 +1289,21 @@ class Prediction(PredictionBatch):
                     solar_full_rate=self.set_charge_low_power_solar_full_rate,
                 )
                 charge_rate_now_curve_step = charge_rate_now_curve * step
+                if fleet:
+                    charge_rate_now_curve_step = fleet.forced_charge_step(
+                        minute_absolute,
+                        charge_window[charge_window_n],
+                        charge_limit_n - soc,
+                        set_charge_low_power,
+                        self.charge_low_power_margin,
+                        battery_rate_max_scaling,
+                        step,
+                        battery_loss,
+                        pv_window_kwh,
+                        self.low_power_pv_threshold_w,
+                        self.set_charge_low_power_solar_full_rate,
+                    )
+                    charge_rate_now_curve = charge_rate_now_curve_step / step
 
                 battery_draw = -max(min(charge_rate_now_curve_step, max(charge_limit_n - soc, pv_now)), 0, -battery_to_max)
                 battery_state = "f+"
@@ -1461,6 +1505,8 @@ class Prediction(PredictionBatch):
                     if credit:
                         metric_keep -= min(-battery_draw * battery_loss, soc_max - soc) * credit
                 soc = min(soc - battery_draw * battery_loss, soc_max)
+            if fleet:
+                fleet.apply(soc - prev_soc)
 
             # Iboost finally count
             if self.iboost_enable:

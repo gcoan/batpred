@@ -123,6 +123,7 @@ from execute import Execute
 from marginal import Marginal, MARGINAL_TIME_OFFSETS
 from plan import Plan
 from fetch import Fetch, LoadSourceMissing
+from fleet_batteries import PER_INVERTER_MODEL_OFF
 from output import Output
 from additional_load import AdditionalLoad
 from userinterface import UserInterface
@@ -891,6 +892,7 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         self.predbat_skipped_version_loaded = False
         self.load_forecast_history = False
         self.prediction_kernel_enable = False
+        self.per_inverter_model = PER_INVERTER_MODEL_OFF  # PROTOTYPE (#830): per_inverter_model in apps.yaml
 
         for root in CONFIG_ROOTS:
             if os.path.exists(root):

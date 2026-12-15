@@ -77,6 +77,7 @@ from const import (
     BATTERY_RATE_GRID_STORE_EXPIRY_DAYS,
 )
 from predbat_metrics import metrics
+from fleet_batteries import parse_per_inverter_model
 from futurerate import FutureRate
 from axle import fetch_axle_sessions, load_axle_slot, fetch_axle_active
 
@@ -4563,6 +4564,28 @@ class Fetch:
             grids.append(entry[2])
         return tuple(grids)
 
+    def inverter_rate_grids(self, soc_maxes, charge_rates, discharge_rates):
+        """
+        PROTOTYPE (#830): rate_grids() for each inverter on its own, as a list of (charge, discharge) grids.
+
+        The temperature curves are C-rates, so the cap they put on an inverter comes from its own battery size and rate: a fast
+        inverter on a small battery is capped in cold weather when the fleet as a whole is not. The learned grids are only
+        learned for the whole fleet, so every inverter uses the same one. Rebuilt only when an input has changed.
+        """
+        cache = self.__dict__.setdefault("battery_rate_grid_cache", {})
+        columns = []
+        for discharge, rates in ((False, charge_rates), (True, discharge_rates)):
+            kind = "discharge" if discharge else "charge"
+            soc_curve, temperature_curve, _, _, fleet_key = self.rate_grid_inputs(discharge)
+            key = (fleet_key, tuple(soc_maxes), tuple(rates), bool(self.battery_rate_grid_auto))
+            learned = self.battery_rate_grid_learned.get(kind) if self.battery_rate_grid_auto else None
+            entry = cache.get("inverter_" + kind)
+            if entry is None or entry[0] != key or entry[1] is not learned:
+                entry = (key, learned, [combine_rate_grid(learned, manual_rate_grid(soc_curve, temperature_curve, soc_max, rate)) for soc_max, rate in zip(soc_maxes, rates)])
+                cache["inverter_" + kind] = entry
+            columns.append(entry[2])
+        return list(zip(*columns))
+
     def apply_rate_grid(self, discharge, manual=None, configured=None):
         """
         Set the engine grid the plan reads for one direction: the learned grid (battery_rate_grid_auto on) laid over the
@@ -5354,6 +5377,9 @@ class Fetch:
         self.calculate_export_on_pv = self.get_arg("calculate_export_on_pv")
         self.calculate_second_pass = self.get_arg("calculate_second_pass")
         self.prediction_kernel_enable = self.get_arg("prediction_kernel_enable", True)
+        self.per_inverter_model, per_inverter_warning = parse_per_inverter_model(self.get_arg("per_inverter_model", None, indirect=False))
+        if per_inverter_warning:
+            self.log("Warn: {}".format(per_inverter_warning))
         self.calculate_inday_adjustment = self.get_arg("calculate_inday_adjustment")
         self.calculate_regions = True
         self.calculate_import_low_export = self.get_arg("calculate_import_low_export")

@@ -438,6 +438,36 @@ Notes:
 - Predbat logs its status once per plan cycle, e.g. `Prediction kernel: enabled and active (...)` or `Prediction kernel: enabled but NOT available (...) - falling back to the Python engine` - check your Predbat log if you enable this and want to confirm it's actually being used.
 - Results are bit-for-bit identical to the Python engine; this option only affects performance, not the plan produced.
 
+### per_inverter_model
+
+**Prototype** - for testing on multi-inverter systems only, see [issue #830](https://github.com/springfall2008/batpred/issues/830). It has no effect with a single inverter.
+
+Predbat normally plans for one combined battery, so it can count on full fleet power long after one of the inverters is empty or full.
+With `per_inverter_model` set it tracks the SoC of each inverter instead, and limits each step of the plan to what the inverters can deliver between them:
+
+```yaml
+  per_inverter_model: judge
+```
+
+- **off** (the default) - one combined battery.
+- **judge** - the plan is chosen exactly as normal, then its forecast (SoC, cost and the plan table) is worked out per inverter. It does not change what your inverters are told to do or add noticeably to planning time.
+- **plan** - every candidate plan is also worked out per inverter, so Predbat can choose a different plan. The compiled prediction kernel does not have this model, so it is turned off and planning is **much slower**:
+in tests 1 second became 2 to 5 minutes. Predbat does nothing else while it plans, so try this on a debug file before running it live. The plan it finds can be better or worse than the normal one.
+
+Predbat logs `Per-inverter model (prototype): mode judge, active` with each plan when it is in use.
+
+To try the settings on a debug file, from the `coverage` directory:
+
+```bash
+./run_all --debug_file predbat_debug.yaml --redo --override per_inverter_model=judge
+```
+
+What the model does not do:
+
+- Inverters supplying the house are assumed to share the load in proportion to their discharge rates, where real inverters often empty in order.
+- Solar charging is shared in the same way. The limit on charging a hybrid inverter directly from solar is still that of the whole fleet.
+- The inverter and export limits are still added up across the fleet, and energy moving from one battery to another is not modelled.
+
 ### Web interface
 
 Docker users can change the web port for the Predbat web interface by setting **web_port** to a new port number. The default port of 5052 must always be used for the Predbat app.
