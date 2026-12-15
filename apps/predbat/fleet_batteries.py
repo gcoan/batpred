@@ -19,6 +19,8 @@ final, saved plan is run through this model) or plan (every candidate plan is, o
 not have this model).
 """
 
+import math
+
 from battery_rate_grid import rate_grid_curve
 from utils import find_charge_rate, rate_curve_function
 
@@ -49,6 +51,63 @@ def parse_per_inverter_model(value):
     return PER_INVERTER_MODEL_OFF, "per_inverter_model '{}' is not one of {}, the per-inverter model is off".format(value, ", ".join(PER_INVERTER_MODELS))
 
 
+def _whole_number(value):
+    """
+    A whole number from an apps.yaml value: an integer, a float or a string that is a whole number. Booleans, fractions, NaN and infinity are
+    refused (ValueError), as they are almost certainly a mistake for an inverter or sequence number.
+    """
+    if isinstance(value, bool):
+        raise ValueError("a boolean is not a whole number")
+    number = float(value)
+    if not math.isfinite(number) or number != int(number):
+        raise ValueError("not a whole number")
+    return int(number)
+
+
+def parse_demand_sequence(raw, count):
+    """
+    Validate the demand_discharge_sequence setting: the order in which the inverters supply the house when nothing is being
+    exported, as a list of {inverter_num, sequence, weight}. Inverters with the lowest sequence number supply the load first, in
+    proportion to their weights, and the next sequence number takes over what those cannot supply. The same setting and the same
+    checks as in the fleet power curves (#6731), so the two can be merged when both are in.
+
+    Args:
+        raw: the setting as read from apps.yaml (anything; None or empty means not set)
+        count: the number of inverters
+
+    Returns:
+        (entries, warnings): the usable entries as dictionaries with integer inverter_num and sequence and a positive float
+        weight (default 100), and a message for each entry that was skipped
+    """
+    entries = []
+    warnings = []
+    if not raw:
+        return entries, warnings
+    if not isinstance(raw, list):
+        return entries, ["demand_discharge_sequence should be a list of entries with inverter_num, sequence and weight"]
+    seen = set()
+    for item in raw:
+        try:
+            inverter_num = _whole_number(item["inverter_num"])
+            sequence = _whole_number(item["sequence"])
+            weight = float(item.get("weight", 100))
+            if not math.isfinite(weight):
+                raise ValueError("weight is not a finite number")
+        except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
+            warnings.append("demand_discharge_sequence entry {} needs a whole inverter_num and sequence, and a numeric weight".format(item))
+            continue
+        if inverter_num < 0 or inverter_num >= count:
+            warnings.append("demand_discharge_sequence entry {} is for inverter {} but there are {} inverters (numbered from 0)".format(item, inverter_num, count))
+        elif sequence < 0 or weight <= 0:
+            warnings.append("demand_discharge_sequence entry {} needs a sequence of 0 or more and a weight above 0".format(item))
+        elif inverter_num in seen:
+            warnings.append("demand_discharge_sequence lists inverter {} more than once, using the first entry".format(inverter_num))
+        else:
+            seen.add(inverter_num)
+            entries.append({"inverter_num": inverter_num, "sequence": sequence, "weight": weight})
+    return entries, warnings
+
+
 def share_by_weight(total, room, weights):
     """Share total across members in proportion to their weights, giving what a member has no room for to the others."""
     out = [0.0] * len(room)
@@ -74,10 +133,11 @@ class FleetBatteries:
     The batteries of a multi-inverter system, one entry per inverter: SoC, capacity and reserve in kWh, rates in kW per minute.
 
     An inverter's share of the fleet's rate in any step is its own maximum rate over the fleet's, which is how the executor
-    shares a change between them.
+    shares a change between them. The exception is the house load, when nothing is being exported: the inverters settle that
+    between themselves, so demand_groups can say in what order they supply it.
     """
 
-    def __init__(self, soc, cap, reserve, rate_charge, rate_discharge, rate_export, rate_min):
+    def __init__(self, soc, cap, reserve, rate_charge, rate_discharge, rate_export, rate_min, demand_groups=None):
         """Hold the per-inverter figures; see from_inverters() for building them from the live inverters."""
         self.soc = list(soc)
         self.cap = cap
@@ -86,6 +146,7 @@ class FleetBatteries:
         self.rate_discharge = rate_discharge
         self.rate_export = rate_export
         self.rate_min = rate_min
+        self.demand_groups = demand_groups
         self.count = len(self.soc)
         self.total_charge = sum(rate_charge)
         # Set by set_curves() for the battery temperature of the step being simulated
@@ -95,13 +156,15 @@ class FleetBatteries:
         # What each inverter could charge and discharge at most in this step, set by the *_step_limit() methods
         self.charge_parts = None
         self.discharge_parts = None
-        self.discharge_weights = rate_discharge
+        self.discharge_groups = [rate_discharge]
 
     @classmethod
-    def from_inverters(cls, inverters, soc_total, soc_max):
+    def from_inverters(cls, inverters, soc_total, soc_max, demand_sequence=None):
         """
         Build from the inverter objects, or the dictionaries a debug dump holds them as. None when the model does not apply: a
         single inverter, or inverters that do not add up to the battery being simulated (a what-if with another battery size).
+
+        demand_sequence is the checked demand_discharge_sequence setting (parse_demand_sequence), empty when it is not set.
         """
 
         def column(name):
@@ -118,11 +181,33 @@ class FleetBatteries:
         if listed > 0:
             # The aggregate is rounded, so bring the two level
             soc = [min(value * soc_total / listed, limit) for value, limit in zip(soc, cap)]
-        return cls(soc, cap, column("reserve"), column("battery_rate_max_charge"), column("battery_rate_max_discharge"), column("battery_rate_max_export"), column("battery_rate_min"))
+        rate_discharge = column("battery_rate_max_discharge")
+        return cls(soc, cap, column("reserve"), column("battery_rate_max_charge"), rate_discharge, column("battery_rate_max_export"), column("battery_rate_min"), cls.build_demand_groups(demand_sequence, rate_discharge))
+
+    @staticmethod
+    def build_demand_groups(demand_sequence, rate_discharge):
+        """
+        The weights the house load is shared by, one list per sequence number in order (0 for an inverter not in it), then the
+        inverters that were not listed by their discharge rates. None without a sequence: all of them by their discharge rates.
+        """
+        listed = [entry for entry in demand_sequence or [] if entry["inverter_num"] < len(rate_discharge)]
+        if not listed:
+            return None
+        groups = []
+        for level in sorted({entry["sequence"] for entry in listed}):
+            weights = [0.0] * len(rate_discharge)
+            for entry in listed:
+                if entry["sequence"] == level:
+                    weights[entry["inverter_num"]] = entry["weight"]
+            groups.append(weights)
+        numbers = {entry["inverter_num"] for entry in listed}
+        if len(numbers) < len(rate_discharge):
+            groups.append([0.0 if i in numbers else rate for i, rate in enumerate(rate_discharge)])
+        return groups
 
     def copy(self):
         """A fresh copy to run one simulation on."""
-        return FleetBatteries(self.soc, self.cap, self.reserve, self.rate_charge, self.rate_discharge, self.rate_export, self.rate_min)
+        return FleetBatteries(self.soc, self.cap, self.reserve, self.rate_charge, self.rate_discharge, self.rate_export, self.rate_min, self.demand_groups)
 
     def build_curves(self, grids, temperature):
         """
@@ -144,7 +229,7 @@ class FleetBatteries:
         """
         rates = self.rate_export if export else self.rate_discharge
         total_rate = sum(rates)
-        self.discharge_weights = rates
+        self.discharge_groups = [rates] if export or not self.demand_groups else self.demand_groups
         if total_rate <= 0:
             self.discharge_parts = [0.0] * self.count
             return 0.0
@@ -209,9 +294,18 @@ class FleetBatteries:
         if delta_soc < 0:
             change = -delta_soc
             room = [max(self.soc[i] - self.reserve[i], 0.0) for i in range(self.count)]
-            moved = share_by_weight(change, [min(room[i], self.discharge_parts[i]) for i in range(self.count)], self.discharge_weights)
+            able = [min(room[i], self.discharge_parts[i]) for i in range(self.count)]
+            moved = [0.0] * self.count
+            left = change
+            for weights in self.discharge_groups:
+                # An inverter in an earlier group that is empty or already at its full rate leaves the rest to the next group
+                taken = share_by_weight(left, able, weights)
+                moved = [moved[i] + taken[i] for i in range(self.count)]
+                left -= sum(taken)
+                if left <= TINY_KWH:
+                    break
             sign = -1.0
-            weights = self.discharge_weights
+            weights = self.rate_discharge
         elif delta_soc > 0:
             change = delta_soc
             room = [max(self.cap[i] - self.soc[i], 0.0) for i in range(self.count)]

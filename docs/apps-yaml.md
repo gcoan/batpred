@@ -468,9 +468,8 @@ What it takes into account for each inverter:
 What it does not do:
 
 - **It does not control inverters separately.** There is still one plan for the whole fleet, so it cannot choose to export from one inverter only, hold one back or rebalance the batteries.
-- **It does not know which inverter supplies the house first.** House load is shared in proportion to the discharge rates until an inverter reaches its reserve. In the example above the 6kW inverter is given 62.5% of the load.
-Real inverters often take the load in order, so the forecast for each battery drifts from reality in Demand (ECO) mode, and a later export can start from the wrong split. There is no setting for the order:
-`demand_discharge_sequence` belongs to the separate `fleet_power_curves_enable` option, and neither is in this version.
+- **It does not work out for itself which inverter supplies the house first.** Set [demand_discharge_sequence](#demand_discharge_sequence) if you know the order. Without it the house load is shared in proportion to the discharge rates
+until an inverter reaches its reserve: in the example above the 6kW inverter is given 62.5% of the load.
 - **It does not know which inverter charges from solar first.** Solar is shared in proportion to the charge rates, where real hybrid inverters usually fill from their own panels first. The limit on charging a hybrid from solar is still that of the whole fleet,
 so solar charging can be overstated once one battery is full.
 - **Hybrid and AC-coupled inverters are not told apart.** `inverter_hybrid`, the losses and the rate scaling are still one setting for the whole fleet, and the inverter and export limits are still added up across it.
@@ -485,6 +484,42 @@ To try the settings on a debug file, from the `coverage` directory:
 
 ```bash
 ./run_all --debug_file predbat_debug.yaml --redo --override per_inverter_model=judge
+```
+
+### demand_discharge_sequence
+
+**Prototype** - only used with [per_inverter_model](#per_inverter_model) set to **judge** or **plan**. Default not set.
+
+When no battery is being force-exported the house load comes from the batteries, but inverters often do not share it evenly: on some sites one inverter supplies the house first and the others only help when it cannot keep up or is empty.
+Which one goes first decides how full each battery is when a later export starts. If you know the order, set it here:
+
+```yaml
+  demand_discharge_sequence:
+    - inverter_num: 2
+      sequence: 0
+    - inverter_num: 0
+      sequence: 1
+      weight: 75
+    - inverter_num: 1
+      sequence: 1
+      weight: 25
+```
+
+- **inverter_num** - the inverter, numbered from 0 in the same order as the other lists in `apps.yaml`.
+- **sequence** - 0 supplies the house first. The next number supplies whatever those before it cannot, because they are at full power or down to their reserve.
+- **weight** - how inverters with the same sequence number share the load between them, in proportion. The default is 100.
+
+In the example inverter 2 goes first, then inverters 0 and 1 share what is left three to one. Inverters you do not list come last and share the rest by their discharge rates. An entry that cannot be used is ignored with a warning in the log.
+
+To find the order, look at the battery power of each inverter on an evening when Predbat is in Demand mode: the first in the sequence is the one that discharges while the others stay near zero.
+
+The sequence does not change how a forced export or charge is shared, or the order in which the batteries fill from solar, and it does not change what your inverters do: it only tells Predbat what to expect of them.
+
+It is saved in the debug file. To try an order on a debug file that does not have one, add `fleet_demand_sequence` to the end of the file, with a **weight** for every entry:
+
+```yaml
+fleet_demand_sequence:
+- {inverter_num: 1, sequence: 0, weight: 100.0}
 ```
 
 ### Web interface

@@ -2778,7 +2778,8 @@ class Plan:
         kernel_message, kernel_is_warning = kernel_status_summary(self.prediction)
         self.log("{}Prediction kernel: {}".format("Warn: " if kernel_is_warning else "", kernel_message))
         if self.per_inverter_model != PER_INVERTER_MODEL_OFF:
-            self.log("Per-inverter model (prototype): mode {}, {}".format(self.per_inverter_model, "active" if self.prediction.fleet_batteries else "not used, as this is not a multi-inverter system"))
+            sequence = ", ".join("inverter {} sequence {} weight {:g}".format(entry["inverter_num"], entry["sequence"], entry["weight"]) for entry in self.fleet_demand_sequence) or "not set"
+            self.log("Per-inverter model (prototype): mode {}, {}, demand discharge sequence {}".format(self.per_inverter_model, "active" if self.prediction.fleet_batteries else "not used, as this is not a multi-inverter system", sequence))
 
         # Check if LoadML is active - it used to force the process pool off, which no longer exists;
         # the kernel's threads are C++ threads with no fork and no NumPy involvement

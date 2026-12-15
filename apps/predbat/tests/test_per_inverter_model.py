@@ -12,7 +12,7 @@
 from types import SimpleNamespace
 
 from const import EXPORT_MODE_TARGET, MINUTE_WATT
-from fleet_batteries import PER_INVERTER_MODEL_JUDGE, PER_INVERTER_MODEL_OFF, PER_INVERTER_MODEL_PLAN, FleetBatteries, parse_per_inverter_model, share_by_weight
+from fleet_batteries import PER_INVERTER_MODEL_JUDGE, PER_INVERTER_MODEL_OFF, PER_INVERTER_MODEL_PLAN, FleetBatteries, parse_demand_sequence, parse_per_inverter_model, share_by_weight
 from prediction import Prediction
 from utils import pack_export_limit
 from tests.test_infra import reset_inverter, reset_rates
@@ -36,6 +36,12 @@ def run_per_inverter_model_tests(my_predbat):
             test_judge_only_changes_saved_runs,
             test_plan_turns_the_kernel_off,
             test_temperature_cap_is_per_inverter,
+            test_parse_demand_sequence,
+            test_sequence_orders_the_house_load,
+            test_sequence_spills_at_full_rate_and_at_reserve,
+            test_sequence_does_not_order_an_export,
+            test_sequence_changes_a_later_export,
+            test_settings_from_apps_yaml,
         ):
             print("**** {} ****".format(test.__name__))
             if test(my_predbat):
@@ -44,6 +50,7 @@ def run_per_inverter_model_tests(my_predbat):
                 print("PASS")
     finally:
         my_predbat.per_inverter_model = PER_INVERTER_MODEL_OFF
+        my_predbat.fleet_demand_sequence = []
         my_predbat.prediction_kernel_enable = False
         my_predbat.battery_temperature_charge_curve = {}
         my_predbat.set_charge_low_power = False
@@ -229,3 +236,90 @@ def test_temperature_cap_is_per_inverter(my_predbat):
     _, soc = simulate(my_predbat, prediction, charge=(0, 60))
     my_predbat.battery_temperature_charge_curve = {}
     return check(abs(soc[60] - (3.96 + 3.6)) < 0.05, "charged {} kWh in an hour, expected 7.56".format(soc[60]))
+
+
+def sequence_of(*entries):
+    """A checked sequence from (inverter_num, sequence, weight) entries"""
+    return [{"inverter_num": number, "sequence": level, "weight": float(weight)} for number, level, weight in entries]
+
+
+def step_fleet(inverters, sequence, discharge_kwh, export=False):
+    """The kWh each inverter gives when the fleet discharges discharge_kwh in one lossless 5 minute step"""
+    total = sum(item.soc_kw for item in inverters)
+    fleet = FleetBatteries.from_inverters(inverters, total, sum(item.soc_max for item in inverters), sequence).copy()
+    fleet.set_curves(fleet.build_curves([(None, None)] * len(inverters), 20))
+    fleet.discharge_step_limit(sum(item.battery_rate_max_discharge for item in inverters), 1.0, 5, 1.0, export=export)
+    fleet.apply(-discharge_kwh)
+    return [item.soc_kw - soc for item, soc in zip(inverters, fleet.soc)]
+
+
+def near(values, expected):
+    """True when two lists of kWh agree"""
+    return len(values) == len(expected) and all(abs(value - want) < 1e-6 for value, want in zip(values, expected))
+
+
+def test_parse_demand_sequence(my_predbat):
+    """Usable entries are kept, with a default weight, and the rest are dropped with a warning each"""
+    entries, warnings = parse_demand_sequence([{"inverter_num": "1", "sequence": 0}, {"inverter_num": 0, "sequence": 1, "weight": 80}], 2)
+    failed = check(entries == sequence_of((1, 0, 100), (0, 1, 80)) and not warnings, "valid entries gave {} {}".format(entries, warnings))
+    bad = [{"inverter_num": 2, "sequence": 0}, {"inverter_num": 0}, {"inverter_num": 0, "sequence": 0, "weight": 0}, "text", {"inverter_num": 1, "sequence": 0}, {"inverter_num": 1, "sequence": 1}]
+    entries, warnings = parse_demand_sequence(bad, 2)
+    failed |= check(entries == sequence_of((1, 0, 100)) and len(warnings) == 5, "bad entries gave {} {}".format(entries, warnings))
+    failed |= check(parse_demand_sequence(None, 2) == ([], []), "an unset sequence is not empty")
+    return failed | check(len(parse_demand_sequence("1,0", 2)[1]) == 1, "a sequence that is not a list gave no warning")
+
+
+def test_sequence_orders_the_house_load(my_predbat):
+    """The first in the sequence takes the whole load, a shared place splits it by weight, and unlisted inverters come last"""
+    fleet = [inverter(5.0, 10.0, 3000), inverter(5.0, 10.0, 3000), inverter(5.0, 10.0, 6000)]
+    failed = check(near(step_fleet(fleet, [], 0.2), [0.05, 0.05, 0.1]), "no sequence does not share by rate")
+    failed |= check(near(step_fleet(fleet, sequence_of((1, 0, 100)), 0.2), [0.0, 0.2, 0.0]), "the first inverter did not take the load")
+    failed |= check(near(step_fleet(fleet, sequence_of((2, 1, 100), (0, 0, 75), (1, 0, 25)), 0.2), [0.15, 0.05, 0.0]), "a shared place was not split by weight")
+    return failed
+
+
+def test_sequence_spills_at_full_rate_and_at_reserve(my_predbat):
+    """What the first cannot supply, at its full rate or down to its reserve, comes from the next and then from the unlisted"""
+    fleet = [inverter(5.0, 10.0, 3000), inverter(5.0, 10.0, 3000), inverter(5.0, 10.0, 6000)]
+    failed = check(near(step_fleet(fleet, sequence_of((1, 0, 100), (0, 1, 100)), 0.6), [0.25, 0.25, 0.1]), "load above the first two inverters' rates did not reach the third")
+    fleet = [inverter(5.0, 10.0, 3000, 1.0), inverter(1.1, 10.0, 3000, 1.0)]
+    return failed | check(near(step_fleet(fleet, sequence_of((1, 0, 100)), 0.2), [0.1, 0.1]), "load below the first inverter's reserve did not reach the next")
+
+
+def test_sequence_does_not_order_an_export(my_predbat):
+    """A forced export is shared by rate whatever the sequence says, as Predbat sets it on every inverter"""
+    fleet = [inverter(5.0, 10.0, 3000), inverter(5.0, 10.0, 6000)]
+    return check(near(step_fleet(fleet, sequence_of((0, 0, 100)), 0.3, export=True), [0.1, 0.2]), "the sequence changed how an export is shared")
+
+
+def test_sequence_changes_a_later_export(my_predbat):
+    """House load runs down whichever inverter goes first, so the export that follows depends on the order"""
+    left = []
+    for sequence in (sequence_of((0, 0, 100)), sequence_of((1, 0, 100))):
+        my_predbat.fleet_demand_sequence = sequence
+        _, soc = simulate(my_predbat, setup_fleet(my_predbat, uneven_fleet(), PER_INVERTER_MODEL_PLAN, load_kw=1.5), export=(360, 480))
+        left.append((soc[360], soc[480]))
+    my_predbat.fleet_demand_sequence = []
+    (fast_before, fast_after), (slow_before, slow_after) = left
+    failed = check(abs(fast_before - 21.0) < 0.05 and abs(slow_before - 21.0) < 0.05, "the fleet SoC before the export is {} and {}, expected 21".format(fast_before, slow_before))
+    # 9kWh of load first: the 6kW inverter has 3kWh left when it went first, and all 12kWh when it did not
+    failed |= check(abs(fast_after - 10.8) < 0.1, "{} left with the fast inverter first, expected 10.8".format(fast_after))
+    return failed | check(abs(slow_after - 1.8) < 0.1, "{} left with the slow inverter first, expected 1.8".format(slow_after))
+
+
+def test_settings_from_apps_yaml(my_predbat):
+    """fetch_config_options reads both settings, and leaves them off when they are not set"""
+    failed = False
+    saved = my_predbat.args.copy()
+    try:
+        my_predbat.args["num_inverters"] = 2
+        my_predbat.args["per_inverter_model"] = "judge"
+        my_predbat.args["demand_discharge_sequence"] = [{"inverter_num": 1, "sequence": 0}]
+        my_predbat.fetch_config_options()
+        failed |= check(my_predbat.per_inverter_model == PER_INVERTER_MODEL_JUDGE and my_predbat.fleet_demand_sequence == sequence_of((1, 0, 100)), "read {} {}".format(my_predbat.per_inverter_model, my_predbat.fleet_demand_sequence))
+        del my_predbat.args["per_inverter_model"], my_predbat.args["demand_discharge_sequence"]
+        my_predbat.fetch_config_options()
+        failed |= check(my_predbat.per_inverter_model == PER_INVERTER_MODEL_OFF and my_predbat.fleet_demand_sequence == [], "not off when unset")
+    finally:
+        my_predbat.args = saved
+    return failed

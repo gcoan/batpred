@@ -893,6 +893,7 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         self.load_forecast_history = False
         self.prediction_kernel_enable = False
         self.per_inverter_model = PER_INVERTER_MODEL_OFF  # PROTOTYPE (#830): per_inverter_model in apps.yaml
+        self.fleet_demand_sequence = []  # demand_discharge_sequence: the order the inverters supply the house, for the per-inverter model
 
         for root in CONFIG_ROOTS:
             if os.path.exists(root):

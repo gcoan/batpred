@@ -233,7 +233,7 @@ class Prediction(PredictionBatch):
             self.fleet_batteries = None
             self.fleet_judge_only = base.per_inverter_model == PER_INVERTER_MODEL_JUDGE
             if base.per_inverter_model != PER_INVERTER_MODEL_OFF and soc_kw is None and soc_max is None:
-                self.fleet_batteries = FleetBatteries.from_inverters(base.inverters, self.soc_kw, self.soc_max)
+                self.fleet_batteries = FleetBatteries.from_inverters(base.inverters, self.soc_kw, self.soc_max, base.fleet_demand_sequence)
                 if self.fleet_batteries is not None:
                     self.fleet_rate_grids = base.inverter_rate_grids(self.fleet_batteries.cap, self.fleet_batteries.rate_charge, self.fleet_batteries.rate_discharge)
 

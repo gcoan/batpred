@@ -77,7 +77,7 @@ from const import (
     BATTERY_RATE_GRID_STORE_EXPIRY_DAYS,
 )
 from predbat_metrics import metrics
-from fleet_batteries import parse_per_inverter_model
+from fleet_batteries import parse_demand_sequence, parse_per_inverter_model
 from futurerate import FutureRate
 from axle import fetch_axle_sessions, load_axle_slot, fetch_axle_active
 
@@ -5380,6 +5380,9 @@ class Fetch:
         self.per_inverter_model, per_inverter_warning = parse_per_inverter_model(self.get_arg("per_inverter_model", None, indirect=False))
         if per_inverter_warning:
             self.log("Warn: {}".format(per_inverter_warning))
+        self.fleet_demand_sequence, sequence_warnings = parse_demand_sequence(self.get_arg("demand_discharge_sequence", [], indirect=False), int(self.get_arg("num_inverters", 1)))
+        for sequence_warning in sequence_warnings:
+            self.log("Warn: {}".format(sequence_warning))
         self.calculate_inday_adjustment = self.get_arg("calculate_inday_adjustment")
         self.calculate_regions = True
         self.calculate_import_low_export = self.get_arg("calculate_import_low_export")
