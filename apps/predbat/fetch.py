@@ -40,6 +40,9 @@ from utils import (
     rate_source,
     rate_slot_keys,
     load_exclude_entity_ids,
+    heat_pump_exclude_ids,
+    heat_pump_forecast_applied,
+    heat_pump_meters,
     load_exclude_split,
 )
 from battery_rate_grid import clean_rate_grid_samples, combine_rate_grid, fit_rate_grid, manual_rate_grid, merge_rate_grid_samples, rate_grid_table
@@ -1896,6 +1899,9 @@ class Fetch:
 
         # Fetch named additional load forecast deltas
         self.rebuild_additional_load_forecasts()
+
+        # The heat-pump forecast (#6157) goes on top with the named loads
+        self.house_load_additional_forecast_adjust = self.add_heat_pump_forecast(self.house_load_additional_forecast_adjust, self.fetch_heat_pump_forecast())
 
         # Load previous load data
         if self.use_ge_cloud_data():
@@ -5174,6 +5180,69 @@ class Fetch:
             if minute < self.minutes_now:
                 self.load_forecast[minute] = value
 
+    def heat_pump_settings(self):
+        """
+        (applied, meters) for the heat-pump forecast (#6157): whether it is on and not read-only, and the heat pump's
+        energy entity ids (heat_pump_energy, else the heat_pump entries of load_exclude_energy).
+        """
+        applied = heat_pump_forecast_applied(self.get_arg("heat_pump_forecast_enable", False), self.get_arg("heat_pump_forecast_shadow", False))
+        meters = heat_pump_meters(self.get_arg("heat_pump_energy", None, indirect=False), self.get_arg("load_exclude_energy", None, indirect=False))
+        return applied, meters
+
+    def fetch_heat_pump_forecast(self):
+        """
+        The heat-pump forecast (#6157) from sensor.<prefix>_heat_pump_forecast, as minute data from midnight, or {} when it
+        is off or read-only (heat_pump_forecast_shadow), when the plan is left as it would be without it.
+
+        The heat pump's meter is taken out of the load history while this is on, so its energy so far today is not in
+        the load; the forecast is rebased to zero at the current minute so it holds none either.
+        """
+        applied, meters = self.heat_pump_settings()
+        if not applied or not meters:
+            return {}
+        results = self.get_state_wrapper("sensor." + self.prefix + "_heat_pump_forecast", attribute="results")
+        if not isinstance(results, dict) or not results:
+            self.log("Warn: Heat pump forecast is enabled but sensor.{}_heat_pump_forecast has no forecast yet".format(self.prefix))
+            return {}
+        data_array = [{"energy": value, "last_updated": key} for key, value in results.items()]
+        forecast, _ = minute_data(
+            data_array,
+            self.forecast_days + 1,
+            self.midnight_utc,
+            "energy",
+            "last_updated",
+            backwards=False,
+            clean_increment=False,
+            smoothing=True,
+            divide_by=1.0,
+            scale=1.0,
+        )
+        if not forecast:
+            return {}
+        start = forecast.get(self.minutes_now, 0)
+        forecast = {minute: (max(0.0, value - start) if minute >= self.minutes_now else 0.0) for minute, value in forecast.items()}
+        self.log("Loaded the heat pump forecast; {}kWh for the rest of today".format(dp1(forecast.get(24 * 60 - PREDICT_STEP, 0))))
+        return forecast
+
+    def add_heat_pump_forecast(self, load_adjust, forecast):
+        """
+        Return the named-load adjustment (energy per plan interval, keyed by minute from midnight) with the heat-pump
+        forecast (cumulative minute data from midnight, zero up to now) added for the minutes from now on.
+
+        Added this way, as named loads are, the heat pump goes on top of the plan's load after load_scaling and the in-day
+        adjustment: the rest of the house running over or under does not scale it, and it does not dilute the in-day
+        comparison, which with its meter taken out of the load history covers the rest of the house only.
+        """
+        if not forecast:
+            return load_adjust
+        combined = dict(load_adjust or {})
+        end = max(forecast)
+        for minute in range(self.minutes_now, end):
+            energy = forecast.get(minute + 1, 0.0) - forecast.get(minute, 0.0)
+            if energy > 0:
+                combined[minute] = combined.get(minute, 0.0) + energy * self.plan_interval_minutes
+        return combined
+
     def fetch_extra_load_forecast(self, now_utc, ml_forecast=None):
         """
         Fetch extra load forecast, this is future load data
@@ -5785,18 +5854,20 @@ class Fetch:
         out. Anything other than such a mapping is warned about once and ignored.
         """
         value = self.get_arg("load_exclude_energy", None, indirect=False)
-        if not value:
-            return []
-        # Each problem is logged once (a different one is logged too), but kept on the status sensor every cycle
-        # while the setting is wrong, as a car_charging_energy with no data is
-        if not isinstance(value, dict):
-            self.load_exclude_warn("Warn: load_exclude_energy must give each load a name and a sensor, for example 'heat_pump: sensor.ashp_energy_today' - ignoring {}".format(value))
-            self.record_status("Warn: load_exclude_energy is not a list of named sensors", had_errors=True)
-            return []
-        entities, bad = load_exclude_entity_ids(value)
-        if bad:
-            self.load_exclude_warn("Warn: load_exclude_energy {} not a sensor - ignoring {}".format("entry is" if len(bad) == 1 else "entries are", ", ".join("{}: {}".format(name, entity) for name, entity in bad)))
-            self.record_status("Warn: load_exclude_energy has an entry that is not a sensor", had_errors=True)
+        entities = []
+        if value:
+            # Each problem is logged once (a different one is logged too), but kept on the status sensor every cycle
+            # while the setting is wrong, as a car_charging_energy with no data is
+            if not isinstance(value, dict):
+                self.load_exclude_warn("Warn: load_exclude_energy must give each load a name and a sensor, for example 'heat_pump: sensor.ashp_energy_today' - ignoring {}".format(value))
+                self.record_status("Warn: load_exclude_energy is not a list of named sensors", had_errors=True)
+            else:
+                entities, bad = load_exclude_entity_ids(value)
+                if bad:
+                    self.load_exclude_warn("Warn: load_exclude_energy {} not a sensor - ignoring {}".format("entry is" if len(bad) == 1 else "entries are", ", ".join("{}: {}".format(name, entity) for name, entity in bad)))
+                    self.record_status("Warn: load_exclude_energy has an entry that is not a sensor", had_errors=True)
+        # heat_pump_energy is taken out too while the heat-pump forecast adds it back (#6157)
+        entities = entities + heat_pump_exclude_ids(*self.heat_pump_settings(), entities)
         return entities
 
     def load_exclude_warn(self, message):
