@@ -10,6 +10,7 @@ It is for houses where heating makes up a large share of the load, so a cold spe
 - [Configuration](#configuration)
 - [Trying it in read-only mode](#trying-it-in-read-only-mode)
 - [How it works](#how-it-works)
+- [Using a local outdoor sensor](#using-a-local-outdoor-sensor)
 - [Using it with ML load prediction or days_previous](#using-it-with-ml-load-prediction-or-days_previous)
 - [Hot water](#hot-water)
 - [The forecast sensor](#the-forecast-sensor)
@@ -56,6 +57,7 @@ predbat:
 | ------ | ---- | ------- | ----------- |
 | `heat_pump_forecast_enable` | Boolean | false | Turns the heat pump forecast on |
 | `heat_pump_energy` | Sensor or list | none | The heat pump's energy meter(s), kWh counting up |
+| `heat_pump_outdoor_temperature` | Sensor | none | Optional local outdoor temperature sensor to fit the curve on, see [Using a local outdoor sensor](#using-a-local-outdoor-sensor) |
 | `heat_pump_forecast_shadow` | Boolean | true | Read-only mode: publish the forecast and its accuracy, but leave the load and the plan unchanged. Set to false to use the forecast |
 
 If you already list your heat pump under [`load_exclude_energy`](apps-yaml.md#excluding-other-loads) with the name `heat_pump` (or `heatpump`, or `heat_pump_2` and so on for more than one), you can leave out `heat_pump_energy`: those entries are used as the meter.
@@ -88,7 +90,12 @@ The last 365 days are used, with recent days counting more (weighting halves abo
 **Meter faults and unusual days.** A day with next to no energy while it was cold enough to heat (below 10 °C) is taken as a meter that stopped counting, and left out.
 Days far from the curve (more than 3 kWh, four times the typical spread and half the curve's value), such as a catch-up spike when a meter comes back or a day away, are left out of a second fit. They are listed in `curve_outliers`.
 
-**The daily shape.** Each forecast day's energy is spread across the hours using days in the last 28 that had a similar temperature, so your heating schedule, setbacks and hot water timing are kept.
+**The daily shape.** Each forecast day's energy is spread across the hours the way your heat pump actually used it on days in the last 28 that had a similar temperature.
+The component doesn't need to know your thermostat's schedule: it learns it from when your heat pump ran.
+If your heating is set back overnight and on mild days the heat pump stays off until the morning, the forecast for a mild day does the same.
+If on cold days it ran through the night despite the setback, the forecast for a cold day includes that too.
+Timed hot water and anything else that happens at the same time each day are kept in the same way.
+After you change your schedule, the shape follows within a few weeks as days with the new schedule build up.
 
 **Recent changes.** If the last 7 days used more or less than the curve says, for example after you raised the flow temperature, the forecast is scaled by half the difference (between 0.7 and 1.4) until the curve catches up. This is published as `curve_bias`.
 
@@ -98,6 +105,26 @@ Days far from the curve (more than 3 kWh, four times the typical spread and half
 Until then, or if there is no temperature forecast, the forecast is the heat pump's average day over the last 7 days.
 
 **During the day.** Each 30-minute run uses the latest temperature forecast for the hours ahead and the recorded temperatures for the hours already past, so a wrongly forecast cold morning corrects itself through the day.
+
+## Using a local outdoor sensor
+
+By default the curve is fitted against the temperature that Predbat's temperature component records, which comes from a weather model for your location.
+If your heat pump has its own outdoor sensor available in Home Assistant, the curve can be fitted on that instead, as it measures the air your heat pump actually works in:
+
+```yaml
+heat_pump_outdoor_temperature: sensor.ashp_outdoor_temperature
+```
+
+The forecast still has to come from the weather forecast, so the component learns how your sensor reads compared with the forecast temperature, from the last 28 days that have both, and adds that offset to the forecast temperatures.
+Its history is read from the sensor's long-term statistics, so the sensor needs a `state_class` of `measurement`.
+Until 5 days with both are available, the forecast temperature is used on its own.
+On a day the sensor missed, the forecast temperature plus the offset is used.
+
+The sensor's attributes show `temperature_source`, the offset (`local_offset`) and how much it varies from day to day (`local_offset_spread`).
+A sensor that tracks the outdoor air closely has a small spread, typically well under 0.5 °C.
+A sensor on a house wall, in a porch or in the sun can read warm by varying amounts, with a spread of a degree or more, and can make the forecast worse; in that case leave this option out.
+
+In testing, a heat pump's own sensor improved the 48-hour forecast a little overall and more on cold days (from 8.2 to 6.2 kWh on one house), while a wall-mounted sensor made it worse.
 
 ## Using it with ML load prediction or days_previous
 
@@ -136,6 +163,8 @@ If one meter covers both, that's fine: the hot water becomes part of the curve's
 | `curve_points` | The curve as [temperature, kWh], for charting |
 | `forecast_hourly` | Yesterday's and today's day-ahead forecast, kWh in each hour from midnight |
 | `days_in_table` | Days of history kept |
+| `temperature_source` | `forecast`, or the local outdoor sensor once its offset is known |
+| `local_offset`, `local_offset_spread`, `local_offset_days` | The local sensor's mean offset from the forecast temperature, its day-to-day spread (°C) and the days it is based on |
 
 The sensor's attributes are larger than Home Assistant's recorder stores, so you will see an "exceed maximum size" warning for it. Its history isn't needed: add it to the recorder `exclude` list as shown in the [FAQ](faq.md#predbat-is-causing-exceed-maximum-size-warning-messages-in-the-home-assistant-core-log).
 
@@ -201,7 +230,8 @@ The card editor reports that it can't show this card in the visual editor; edit 
 
 ## Charting the forecast against what was used
 
-With the [ApexCharts card](https://github.com/RomRider/apexcharts-card) you can compare yesterday's and today's day-ahead forecast, hour by hour, with what the heat pump used.
+With the [ApexCharts card](https://github.com/RomRider/apexcharts-card) you can compare yesterday's and today's day-ahead forecast, hour by hour, with what the heat pump used, and the outdoor temperature on a second axis.
+The header shows today's energy so far, used against forecast, for the hours completed. Each figure takes the colour of its series: orange for what was used, blue for the forecast, and grey for the outdoor temperature (dashed where it is forecast).
 Replace `sensor.ashp_energy_today` with your `heat_pump_energy` sensor:
 
 ```yaml
@@ -209,25 +239,55 @@ type: custom:apexcharts-card
 header:
   show: true
   title: Heat pump forecast against actual
+  show_states: true
 graph_span: 2d
 span:
   start: day
   offset: -1d
+now:
+  show: true
+  label: Now
+apex_config:
+  xaxis:
+    labels:
+      datetimeUTC: false
+      format: ddd HH:mm
+  tooltip:
+    x:
+      format: ddd HH:mm
 yaxis:
-  - min: 0
+  - id: energy
+    min: 0
     decimals: 1
+    apex_config:
+      title:
+        text: kWh per hour
+  - id: temperature
+    opposite: true
+    decimals: 0
+    apex_config:
+      title:
+        text: Outdoor temperature (°C)
 series:
   - entity: sensor.ashp_energy_today
     name: Actual
     type: column
+    color: "#e67e22"
+    yaxis_id: energy
     statistics:
       type: change
       period: hour
       align: start
+    show:
+      in_header: false
   - entity: sensor.predbat_heat_pump_forecast
     name: Day-ahead forecast
     type: line
     curve: stepline
+    color: "#2e86de"
+    yaxis_id: energy
+    show:
+      in_header: false
     data_generator: |
       const out = [];
       const days = entity.attributes.forecast_hourly || {};
@@ -236,6 +296,53 @@ series:
         days[day].forEach((value, hour) => out.push([start + hour * 3600000, value]));
       }
       return out;
+  - entity: sensor.ashp_energy_today
+    name: Used today
+    color: "#e67e22"
+    float_precision: 1
+    yaxis_id: energy
+    statistics:
+      type: change
+      period: day
+      align: start
+    show:
+      in_chart: false
+  - entity: sensor.predbat_heat_pump_forecast
+    name: Forecast so far
+    color: "#2e86de"
+    float_precision: 1
+    yaxis_id: energy
+    show:
+      in_chart: false
+    data_generator: |
+      const d = new Date();
+      const key = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+      const hours = (entity.attributes.forecast_hourly || {})[key] || [];
+      return [[Date.now(), hours.slice(0, d.getHours()).reduce((a, b) => a + b, 0)]];
+  - entity: sensor.predbat_temperature
+    name: Temperature
+    type: line
+    color: "#7f8c8d"
+    yaxis_id: temperature
+    extend_to: false
+    show:
+      in_header: false
+    data_generator: |
+      const now = Date.now();
+      return Object.entries(entity.attributes.results || {}).map(([t, v]) => [new Date(t).getTime(), v]).filter(p => p[0] <= now);
+  - entity: sensor.predbat_temperature
+    name: Temperature forecast
+    type: line
+    stroke_dash: 4
+    color: "#7f8c8d"
+    yaxis_id: temperature
+    extend_to: false
+    show:
+      in_header: false
+      in_legend: false
+    data_generator: |
+      const now = Date.now();
+      return Object.entries(entity.attributes.results || {}).map(([t, v]) => [new Date(t).getTime(), v]).filter(p => p[0] >= now);
 ```
 
 ## Troubleshooting
