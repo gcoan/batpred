@@ -188,6 +188,7 @@ class HeatPumpForecast(ComponentBase):
         self.local_temp_entity = heat_pump_outdoor_temperature if isinstance(heat_pump_outdoor_temperature, str) and heat_pump_outdoor_temperature.startswith("sensor.") else None
         self.offset = (None, None, 0)
         self.local_bootstrapped = False
+        self.last_run_day = None
         self.shadow = bool(heat_pump_forecast_shadow)
         self.energy_entities = [entity for entity in heat_pump_meters(heat_pump_energy, load_exclude_energy) if entity.startswith("sensor.")]
         self.table = {}
@@ -440,11 +441,20 @@ class HeatPumpForecast(ComponentBase):
                 self.set_day(day, temp_local=mean)
 
     def update_recent(self, today, days=RECENT_DAYS):
-        """Refresh the last few complete days (days of them) from the recent history and the temperature sensor."""
-        series = self.base.minute_data_import_export(days + 1, self.now_utc, self.energy_entities, required_unit="kWh", required=False)
-        if series:
-            for days_ago, hourly in hourly_from_incrementing(series, self.minutes_now, days).items():
-                self.set_day(today - timedelta(days=days_ago), hourly=hourly)
+        """
+        Refresh the last few complete days (days of them) from the meter's hourly long-term statistics, which Home
+        Assistant keeps right across a meter reset, else from the recent state history; and the temperature sensor.
+        """
+        rows = self.fetch_statistics(self.midnight_utc - timedelta(days=days), self.midnight_utc)
+        if rows:
+            for day, hourly in hourly_from_statistics(rows, self.midnight_utc).items():
+                if day < today:
+                    self.set_day(day, hourly=hourly)
+        else:
+            series = self.base.minute_data_import_export(days + 1, self.now_utc, self.energy_entities, required_unit="kWh", required=False)
+            if series:
+                for days_ago, hourly in hourly_from_incrementing(series, self.minutes_now, days).items():
+                    self.set_day(today - timedelta(days=days_ago), hourly=hourly)
         for day, mean in daily_means_from_hourly(self.temperature_hourly(), self.midnight_utc).items():
             if day < today:
                 self.set_day(day, temp=mean)
@@ -530,14 +540,14 @@ class HeatPumpForecast(ComponentBase):
         self.dashboard_item("sensor." + self.prefix + "_heat_pump_forecast", state=dp2(rest_of_today), attributes=attributes, app="heat_pump")
 
     async def run(self, seconds, first):
-        """Main loop: refresh the table and the forecast every 30 minutes."""
+        """Main loop: refresh the table and the forecast every 30 minutes, and as soon as a new day starts."""
         if not self.enabled or not self.energy_entities:
             self.update_success_timestamp()
             return True
-        if not first and seconds % RUN_EVERY_SECONDS != 0:
+        today = self.midnight_utc.date()
+        if not first and seconds % RUN_EVERY_SECONDS != 0 and today == self.last_run_day:
             return True
         try:
-            today = self.midnight_utc.date()
             if not self.table_loaded:
                 await self.load_table()
             if not self.bootstrapped:
@@ -574,4 +584,5 @@ class HeatPumpForecast(ComponentBase):
             self.update_success_timestamp()
         except Exception as error:  # pylint: disable=broad-except
             self.log("Warn: HeatPumpForecast: exception in run loop: {}".format(error))
+        self.last_run_day = today
         return True

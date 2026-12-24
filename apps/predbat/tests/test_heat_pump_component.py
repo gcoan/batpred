@@ -284,6 +284,26 @@ def _test_run_no_statistics(my_predbat):
     return failed
 
 
+def _test_recent_days_from_statistics(my_predbat):
+    """Recent days come from the long-term statistics, so a meter reset in the state history does not zero them."""
+    failed = 0
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = _make_base(history_days=30, storage=make_test_storage(my_predbat, tmpdir))
+        # State history across a meter reset: the counter drops from 12000 to 0 four days ago
+        minutes_now = 14 * 60 + 30
+        series = {ago: (12000.0 if ago > minutes_now + 4 * 1440 else 0.0) for ago in range(minutes_now + 9 * 1440, -1, -1)}
+        base.minute_data_import_export = lambda *a, **k: series
+        component = MockHeatPumpForecast(base)
+        _archive_for(component)
+        asyncio.run(component.run(0, True))
+        for days_ago in (1, 2, 6):
+            day = (MIDNIGHT.date() - timedelta(days=days_ago)).strftime("%Y-%m-%d")
+            expected = sum(_house_hourly(_house_temp(-days_ago)))
+            got = component.table.get(day, {}).get("energy")
+            failed = _check(failed, got is not None and abs(got - expected) < 0.01, "{} should keep its statistics energy {:.1f}, got {}".format(day, expected, got))
+    return failed
+
+
 def _test_shadow_and_fallback_meter(my_predbat):
     """Read-only mode publishes as normal but says it is not applied; the meter can come from load_exclude_energy."""
     failed = 0
@@ -451,6 +471,26 @@ def _test_hourly_targets(my_predbat):
     return failed
 
 
+def _test_runs_at_new_day(my_predbat):
+    """Between the 30-minute runs the component waits, except that it runs as soon as a new day starts."""
+    failed = 0
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = _make_base(history_days=30, storage=make_test_storage(my_predbat, tmpdir))
+        component = MockHeatPumpForecast(base)
+        _archive_for(component)
+        asyncio.run(component.run(0, True))
+        calls = []
+        component.update_recent = lambda today, days: calls.append(today)
+        asyncio.run(component.run(5, False))
+        failed = _check(failed, not calls, "a run 5 seconds later on the same day should wait")
+        base.now_utc = base.now_utc + timedelta(days=1)
+        asyncio.run(component.run(10, False))
+        failed = _check(failed, len(calls) == 1, "the first call on a new day should run, got {} runs".format(len(calls)))
+        asyncio.run(component.run(15, False))
+        failed = _check(failed, len(calls) == 1, "the next call on that day should wait again, got {} runs".format(len(calls)))
+    return failed
+
+
 def _test_fetch_wiring(my_predbat):
     """fetch.py: the meter is excluded only while the forecast is on, and the published forecast is read back rebased to now and added with the named loads."""
     failed = 0
@@ -519,6 +559,7 @@ def run_heat_pump_component_tests(my_predbat):
         ("run_short_history_fallback", lambda: _test_run_short_history_fallback(my_predbat)),
         ("run_disabled", lambda: _test_run_disabled()),
         ("run_no_statistics", lambda: _test_run_no_statistics(my_predbat)),
+        ("recent_days_from_statistics", lambda: _test_recent_days_from_statistics(my_predbat)),
         ("shadow_and_fallback_meter", lambda: _test_shadow_and_fallback_meter(my_predbat)),
         ("forecast_check", lambda: _test_forecast_check()),
         ("point_status", lambda: _test_point_status()),
@@ -526,6 +567,7 @@ def run_heat_pump_component_tests(my_predbat):
         ("local_offset", lambda: _test_local_offset()),
         ("local_temperature_sensor", lambda: _test_local_temperature_sensor(my_predbat)),
         ("hourly_targets", lambda: _test_hourly_targets(my_predbat)),
+        ("runs_at_new_day", lambda: _test_runs_at_new_day(my_predbat)),
         ("fetch_wiring", lambda: _test_fetch_wiring(my_predbat)),
     ):
         print("  Running heat_pump_component {}...".format(name))
