@@ -142,7 +142,7 @@ If the amount of solar clipping predicted to occur in that slot is more than 0.1
 This is ML load prediction's forecast when `load_ml_source` is on, or the automatic forecast from past days (`days_previous_auto`), plus any sensors set in **load_forecast**, such as PredAI or PredHeat.
 If there is more than one they are shown separated by commas. The [heat pump forecast](heat-pump-forecast.md) is not included here as it is added directly to **Load kWh**
 
-- **Car kWh** - The total predicted car charging for the half-hour slot. This column will only be shown if *num_cars* in `apps.yaml` is 1 or more.<BR>
+- **Car kWh** - The total predicted car charging for the half-hour slot. This column will only be shown if *num_cars* is 1 or more.<BR>
 If the car is planned to be charged in that slot then the kWh will be coloured Yellow, otherwise, it will be White.
 
 - **iBoost kWh** - The energy planned for solar diverter immersion heating such as iBoost or MyEnergi Eddi.
